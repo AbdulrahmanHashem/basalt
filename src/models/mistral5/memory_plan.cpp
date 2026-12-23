@@ -273,20 +273,29 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         }
     };
     int64_t avail[2] = {0, 0}, avail_full[2] = {0, 0};
+    int64_t plan_avail[2] = {0, 0}, stage_n[2] = {0, 0}, plan_full[2] = {0, 0}, stage_full[2] = {0, 0};
+    auto reserve_stage = [&] {
+        tp_reserve_stage_slots(avail, g.n_moe, g.n_expert, store_mtp, !req.diag_tier_frozen, req.expert_cache,
+                               plan_avail, stage_n);
+        tp_reserve_stage_slots(avail_full, g.n_moe, g.n_expert, store_mtp, !req.diag_tier_frozen, req.expert_cache,
+                               plan_full, stage_full);
+    };
     calc_cards(full_ram, avail, avail_full);
+    reserve_stage();
     TpSlotSplit sp, sp_full;
     std::string reason;
     const bool full_fits = tp_ram_fits(full_ram, req.resident_budget, pin, p.host.pinned, ram_res, reason);
     if (p.why.empty()) {
         if (!full_fits) {
             TpSlotSplit sp0;
-            if (!tp_plan_split(sp0, avail, g.n_moe, g.n_expert, g.n_used, store_mtp, req.expert_cache,
+            if (!tp_plan_split(sp0, plan_avail, g.n_moe, g.n_expert, g.n_used, store_mtp, req.expert_cache,
                                req.diag_tier_vram, w, p.cards[0].free + p.cards[1].free, reserve.mib, reason)) {
                 p.why = "mistral5: " + reason;
             } else {
                 const uint64_t est_ram = tp_homes_ram_bytes(experts, g.n_expert, sp0, !req.diag_tier_frozen, core::ram_padded);
                 calc_cards(est_ram, avail, avail_full);
-                if (!tp_plan_split(sp, avail, g.n_moe, g.n_expert, g.n_used, store_mtp, req.expert_cache,
+                reserve_stage();
+                if (!tp_plan_split(sp, plan_avail, g.n_moe, g.n_expert, g.n_used, store_mtp, req.expert_cache,
                                    req.diag_tier_vram, w, p.cards[0].free + p.cards[1].free, reserve.mib, reason)) {
                     p.why = "mistral5: " + reason;
                 } else {
@@ -297,19 +306,20 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
             }
         } else if (req.expert_cache > 0) {
             const uint64_t free = p.cards[0].free + p.cards[1].free;
-            if (!tp_exact_slots(sp, avail, g.n_moe, g.n_expert, store_mtp, req.expert_cache, req.diag_tier_vram,
+            if (!tp_exact_slots(sp, plan_avail, g.n_moe, g.n_expert, store_mtp, req.expert_cache, req.diag_tier_vram,
                                 free, reserve.mib, reason))
                 p.why = "mistral5: " + reason;
             sp_full = sp;   // an explicit count never borrows the KV tail
         } else {
-            sp = tp_split_slots(avail, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
-            sp_full = tp_split_slots(avail_full, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
+            sp = tp_split_slots(plan_avail, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
+            sp_full = tp_split_slots(plan_full, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
+        }
         }
     }
     if (p.why.empty() && !full_fits) {
         sp_full = req.expert_cache > 0
                       ? sp
-                      : tp_split_slots(avail_full, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
+                      : tp_split_slots(plan_full, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
     }
     int64_t held = 0;
     for (int r = 0; r < 2 && p.why.empty(); ++r) {
@@ -318,7 +328,7 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
         c.experts += sp.mtp_n[r];
         for (int64_t n : sp_full.counts[r]) c.experts_full += n;
         c.experts_full += sp_full.mtp_n[r];
-        c.expert_bytes = (uint64_t) c.experts * slot;
+        c.expert_bytes = (uint64_t) (c.experts + stage_n[r]) * slot;
         held += c.experts;
     }
     p.host.experts = std::max<int64_t>(0, p.experts_total - held);
