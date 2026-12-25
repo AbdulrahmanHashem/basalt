@@ -305,5 +305,15 @@ int main() {
         // Very slow link -> clamped to upper cap (1536).
         CHECK(tp_chunk_from(28, 512, 85, 101, 2.50, 2.50, 16) == 1536);
     }
+
+    // Idle pinned LentStore retention policy.
+    {
+        constexpr uint64_t gib = 1ull << 30;
+        CHECK(!tp_lent_keep_idle_pinned(false, 32 * gib, 2 * gib));
+        CHECK(!tp_lent_keep_idle_pinned(true, 3 * gib, 1 * gib));
+        CHECK(tp_lent_keep_idle_pinned(true, 4 * gib, 4 * gib));
+        CHECK(!tp_lent_keep_idle_pinned(true, 7 * gib, 9 * gib));
+        CHECK(tp_lent_keep_idle_pinned(true, 9 * gib, 9 * gib));
+    }
     std::puts("tensor expert limits OK");
 }

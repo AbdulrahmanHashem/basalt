@@ -345,4 +345,10 @@ inline int tp_chunk_from(int n_moe, int n_expert, int c0, int c1, double ms0, do
     return std::clamp(aligned, kMin, kMax);
 }
 
+// Whether idle pinned LentStore slabs stay warm after reclaim(): only while RAM is healthy and remaining usable
+// pinned headroom covers both 4 GiB and the idle slabs themselves (preventing idle slabs from hoarding tight RAM).
+inline bool tp_lent_keep_idle_pinned(bool guard_ok, uint64_t usable_pin, uint64_t idle_pinned_bytes) {
+    return guard_ok && usable_pin >= std::max<uint64_t>(4ull << 30, idle_pinned_bytes);
+}
+
 }  // namespace basalt::models::mistral5
