@@ -279,4 +279,23 @@ inline bool tp_promo_cand_before(uint16_t looks_a, uint64_t stamp_a, int layer_a
     return layer_a != layer_b ? layer_a < layer_b : exp_a < exp_b;
 }
 
+// Checks whether an active TpPromptPath arena can be reused for `rows` without rebuilding:
+// - Reuses on trailing single-chunk slices (want_passes <= 1) while began_ is active so the tail slice of a
+//   multi-pass prompt avoids a useless reclaim + re-lend right before decode calls end().
+// - Rebuilds when a multi-pass request arrives on a smaller pass_rows arena (e.g. a 64K solo slice after a 16K
+//   slice), unless the active arena was already memory-capped below want_passes.
+inline bool tp_prompt_reuse_ok(bool began, int rows_have, int want, bool same_gen, const std::vector<int>& pass_rows,
+                               int rows, int want_passes, bool multi_pass_capped) {
+    if (!began || rows_have < want || !same_gen || pass_rows.empty()) return false;
+    if (want_passes <= 1) return true;
+    if ((int) pass_rows.size() >= want_passes) {
+        for (int s = 1; s < want_passes; ++s) {
+            const int need_r = std::min(rows_have, rows - s * rows_have);
+            if (pass_rows[(size_t) s] < need_r) return false;
+        }
+        return true;
+    }
+    return multi_pass_capped;
+}
+
 }  // namespace basalt::models::mistral5

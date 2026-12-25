@@ -242,5 +242,29 @@ int main() {
         CHECK(tp_promo_cand_before(5, pass0 + 1, 2, 1, 5, pass0 + 1, 2, 9));
         CHECK(!tp_promo_cand_before(5, pass0 + 1, 2, 9, 5, pass0 + 1, 2, 1));
     }
+    // TpPromptPath arena reuse: upgrades 1-pass -> multi-pass, reuses trailing 1-pass slices, avoids capped thrashing.
+    {
+        const std::vector<int> p1{16384};
+        const std::vector<int> p2_short{16384, 8192};
+        const std::vector<int> p2_full{16384, 16384};
+        const std::vector<int> p4{16384, 16384, 16384, 16384};
+        CHECK(!tp_prompt_reuse_ok(false, 16384, 16384, true, p4, 65536, 4, false));
+        CHECK(!tp_prompt_reuse_ok(true, 8192, 16384, true, p1, 16384, 1, false));
+        CHECK(!tp_prompt_reuse_ok(true, 16384, 16384, false, p4, 65536, 4, false));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p1, 16384, 1, false));
+        // 16K (pass=1) followed by 64K (want_passes=4): must rebuild so solo prefill upgrades to pass=4!
+        CHECK(!tp_prompt_reuse_ok(true, 16384, 16384, true, p1, 65536, 4, false));
+        // 64K (pass=4) followed by 64K or trailing 8K slice: reuses without teardown/rebuild.
+        CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p4, 65536, 4, false));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 8192, true, p4, 8192, 1, false));
+        // Partial second pass (8192) followed by full 32K (16384+16384): must rebuild; 24K fits.
+        CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p2_short, 24576, 2, false));
+        CHECK(!tp_prompt_reuse_ok(true, 16384, 16384, true, p2_short, 32768, 2, false));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p2_full, 32768, 2, false));
+        CHECK(!tp_prompt_reuse_ok(true, 16384, 16384, true, p2_full, 65536, 4, false));
+        // Memory-capped multi-pass arena (e.g. pass=2 or pass=1 when VRAM could not fit pass=4): reuses to avoid thrashing.
+        CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p2_full, 65536, 4, true));
+        CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p1, 65536, 4, true));
+    }
     std::puts("tensor expert limits OK");
 }
