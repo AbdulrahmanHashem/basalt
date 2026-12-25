@@ -148,9 +148,17 @@ bool Session::prefill_step(const int32_t* tokens, const float* embeds, int& rows
 // The prompt path's room back to the tier, before windows decode.
 bool Session::prompt_end(std::string& err) { return m_.tp2() ? tp_prompt_->end(err) : prompt_->end(stream_, err); }
 
-// The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks (about
-// a second when most are off it, the time of some 300 rows in windows), so with experts off the card from kCopiedFrom.
+// The rows from which a read runs as a chunk rather than windows: a chunk copies in every expert the card lacks,
+// so with experts off the card switch only past the H2D-sweep vs decode-window breakeven.
 int Session::chunk_from() const {
+    if (m_.tp2()) {
+        if (!m_.experts_off()) return 2 * kRows;
+        const TpExpertStore* ex = m_.tp_experts();
+        const int64_t mtp_half = m_.mtp(0) ? g_.n_expert / 2 : 0;
+        const int c0 = (int) std::clamp<int64_t>((ex->gpu_slots(0) - mtp_half) / std::max(g_.n_moe, 1), 0, g_.n_expert);
+        const int c1 = (int) std::clamp<int64_t>((ex->gpu_slots(1) - mtp_half) / std::max(g_.n_moe, 1), 0, g_.n_expert);
+        return tp_chunk_from(g_.n_moe, g_.n_expert, c0, c1, ex->h2d_ms_per_blob(0), ex->h2d_ms_per_blob(1), kRows);
+    }
     constexpr int kCopiedFrom = 320;
     return m_.experts_off() ? kCopiedFrom : 2 * kRows;
 }

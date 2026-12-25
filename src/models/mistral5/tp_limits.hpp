@@ -327,4 +327,22 @@ inline void tp_cold_split(int c0, int c1, int n_expert, double ms0, double ms1, 
     }
 }
 
+// Breakeven prompt rows where TP=2's cold-expert prefill sweep beats reading in decode windows of `k_rows`.
+// Scales from measured per-card H2D transfer time (falling back to 320 when unmeasured, 2*k_rows when all experts
+// reside in VRAM) so fast PCIe links switch early and slower/asymmetric links fold short follow-ups into windows.
+inline int tp_chunk_from(int n_moe, int n_expert, int c0, int c1, double ms0, double ms1, int k_rows) {
+    constexpr int kMin = 320, kMax = 1536;
+    const int cold = std::max(0, n_expert - c0 - c1);
+    if (cold == 0) return 2 * k_rows;
+    if (ms0 <= 0.0 || ms1 <= 0.0 || n_moe <= 0) return kMin;
+    int k0 = 0, k1 = 0;
+    tp_cold_split(c0, c1, n_expert, ms0, ms1, k0, k1);
+    const double sweep_ms = (double) n_moe * std::max((double) k0 * ms0, (double) k1 * ms1);
+    const double off_frac = (double) cold / (double) std::max(n_expert, 1);
+    const double ms_per_row = std::max(0.5, 4.5 * off_frac);
+    const int rows = (int) (sweep_ms / ms_per_row);
+    const int aligned = ((rows + k_rows - 1) / k_rows) * k_rows;
+    return std::clamp(aligned, kMin, kMax);
+}
+
 }  // namespace basalt::models::mistral5

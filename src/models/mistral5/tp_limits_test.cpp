@@ -290,5 +290,20 @@ int main() {
         tp_cold_split(256, 256, 512, 0.50, 1.00, k0, k1);
         CHECK(k0 == 0 && k1 == 0);
     }
+
+    // DMA-derived TP=2 chunk threshold.
+    {
+        // All experts on GPU -> 2 * kRows (32).
+        CHECK(tp_chunk_from(28, 512, 256, 256, 0.50, 1.00, 16) == 32);
+        // Unmeasured DMA -> conservative floor (320).
+        CHECK(tp_chunk_from(28, 512, 85, 101, 0.0, 0.0, 16) == 320);
+        // Fast symmetric PCIe -> stays at floor (320).
+        CHECK(tp_chunk_from(28, 512, 85, 101, 0.08, 0.08, 16) == 320);
+        // Slower asymmetric PCIe -> raises threshold smoothly on kRows multiples within [320, 1536].
+        const int asym = tp_chunk_from(28, 512, 85, 101, 0.50, 1.00, 16);
+        CHECK(asym >= 960 && asym <= 1280 && (asym % 16) == 0);
+        // Very slow link -> clamped to upper cap (1536).
+        CHECK(tp_chunk_from(28, 512, 85, 101, 2.50, 2.50, 16) == 1536);
+    }
     std::puts("tensor expert limits OK");
 }
