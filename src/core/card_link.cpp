@@ -20,12 +20,14 @@ namespace basalt::core {
 namespace detail {
 cudaError_t launch_peer_uva_copy_xor(uint32_t* dst, const uint32_t* src, size_t n_words, uint32_t mask,
                                      cudaStream_t stream);
+cudaError_t launch_peer_mrd_flush(const void* peer_ptr, uint32_t* local_sink, cudaStream_t stream);
 }  // namespace detail
 
 namespace {
 
 enum class PairState : uint8_t {
     Verified,
+    VerifiedFlush,
     Unavailable,
     Corrupt,
 };
@@ -69,7 +71,81 @@ bool check_probe_words(const std::vector<uint32_t>& got, const std::vector<uint3
     return false;
 }
 
-bool verify_peer_link(int a, int b, std::string& reason) {
+bool verify_flushed_push_dir(int src, int dst, uint32_t* d_src, uint32_t* d_dst, cudaStream_t st_src,
+                             cudaStream_t st_dst, std::vector<uint32_t>& h_src, std::vector<uint32_t>& h_chk,
+                             uint32_t tag, std::string& reason) {
+    uint32_t* sink = nullptr;
+    cudaEvent_t ev = nullptr;
+    auto cleanup = [&]() {
+        const OnDevice on_s(src);
+        if (ev != nullptr) (void) cudaEventDestroy(ev);
+        if (sink != nullptr) (void) cudaFree(sink);
+        (void) cudaGetLastError();
+    };
+    {
+        const OnDevice on_s(src);
+        cudaError_t e = cudaMalloc(&sink, sizeof(uint32_t));
+        if (e == cudaSuccess) e = cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+        if (e != cudaSuccess) {
+            reason = std::string("MRd flush setup: ") + cudaGetErrorString(e);
+            cleanup();
+            return false;
+        }
+    }
+    constexpr size_t kSizes[2] = {32768, 65536};
+    constexpr int kIters = 16;
+    for (size_t bytes : kSizes) {
+        const size_t words = bytes / sizeof(uint32_t);
+        h_src.resize(words);
+        h_chk.resize(words);
+        for (int it = 0; it < kIters; ++it) {
+            fill_probe_pattern(h_src, 0x55550000u ^ tag ^ ((uint32_t) it * 2654435761u) ^ (uint32_t) bytes);
+            std::memset(h_chk.data(), 0x55, bytes);
+            {
+                const OnDevice on_d(dst);
+                cudaError_t e = cudaMemsetAsync(d_dst, 0xCD, bytes, st_dst);
+                if (e == cudaSuccess) e = cudaStreamSynchronize(st_dst);
+                if (e != cudaSuccess) {
+                    reason = std::string("MRd flush memset: ") + cudaGetErrorString(e);
+                    cleanup();
+                    return false;
+                }
+            }
+            {
+                const OnDevice on_s(src);
+                cudaError_t e = cudaMemcpyAsync(d_src, h_src.data(), bytes, cudaMemcpyHostToDevice, st_src);
+                if (e == cudaSuccess) e = cudaMemcpyPeerAsync(d_dst, dst, d_src, src, bytes, st_src);
+                if (e == cudaSuccess) e = detail::launch_peer_mrd_flush(d_dst, sink, st_src);
+                if (e == cudaSuccess) e = cudaEventRecord(ev, st_src);
+                if (e != cudaSuccess) {
+                    reason = std::string("MRd flush push: ") + cudaGetErrorString(e);
+                    cleanup();
+                    return false;
+                }
+            }
+            {
+                const OnDevice on_d(dst);
+                cudaError_t e = cudaStreamWaitEvent(st_dst, ev, 0);
+                if (e == cudaSuccess) e = cudaMemcpyAsync(h_chk.data(), d_dst, bytes, cudaMemcpyDeviceToHost, st_dst);
+                if (e == cudaSuccess) e = cudaStreamSynchronize(st_dst);
+                if (e != cudaSuccess) {
+                    reason = std::string("MRd flush D2H: ") + cudaGetErrorString(e);
+                    cleanup();
+                    return false;
+                }
+            }
+            if (!check_probe_words(h_chk, h_src, 0u, "MRd-flushed cudaMemcpyPeerAsync push", reason)) {
+                cleanup();
+                return false;
+            }
+        }
+    }
+    cleanup();
+    return true;
+}
+
+bool verify_peer_link(int a, int b, std::string& reason, bool& needs_flush) {
+    needs_flush = false;
     constexpr size_t kProbeWords = 16384;   // 64 KiB
     constexpr size_t kProbeBytes = kProbeWords * sizeof(uint32_t);
 
@@ -143,10 +219,9 @@ bool verify_peer_link(int a, int b, std::string& reason) {
         if (e == cudaSuccess) e = cudaStreamSynchronize(st_a);
         if (e != cudaSuccess) return fail_cuda("cudaMemcpyPeerAsync(pull)", e);
     }
-    if (!check_probe_words(h_chk, h_src, 0u, "cudaMemcpyPeerAsync pull", reason)) {
-        cleanup();
-        return false;
-    }
+    bool dma_failed = false;
+    std::string dma_reason;
+    if (!check_probe_words(h_chk, h_src, 0u, "cudaMemcpyPeerAsync pull", dma_reason)) dma_failed = true;
 
     // 2. DMA push (a -> b) via cudaMemcpyPeerAsync
     fill_probe_pattern(h_src, 0x22220002u ^ pair_tag);
@@ -170,8 +245,9 @@ bool verify_peer_link(int a, int b, std::string& reason) {
         if (e != cudaSuccess) return fail_cuda("D2H(push)", e);
     }
     if (!check_probe_words(h_chk, h_src, 0u, "cudaMemcpyPeerAsync push", reason)) {
-        cleanup();
-        return false;
+        if (!dma_failed) dma_reason = reason;
+        dma_failed = true;
+        reason.clear();
     }
 
     // 3 & 4. Direct UVA kernel peer read (MRd) and peer write (MWr) when both devices support UVA.
@@ -232,6 +308,16 @@ bool verify_peer_link(int a, int b, std::string& reason) {
         }
     }
 
+    // Always require MRd-flushed peer push on this local branch so warm P-state startups cannot miss rare
+    // cross-root-port posted-write reordering; verify the enabled direction (a -> b) explicitly before returning.
+    if (!verify_flushed_push_dir(a, b, d_a, d_b, st_a, st_b, h_src, h_chk, pair_tag ^ 0x20000u, reason)) {
+        if (reason.empty()) reason = dma_reason;
+        cleanup();
+        return false;
+    }
+    needs_flush = true;
+    reason = dma_failed ? dma_reason : "un-flushed probe passed on this start, flush kept active";
+
     cleanup();
     return true;
 }
@@ -257,14 +343,20 @@ void disable_pair_both_ways_locked(int a, int b) {
     }
 }
 
-bool enable_pair_locked(int from, int to, bool* driver_can) {
+bool enable_pair_locked(int from, int to, bool* driver_can, bool allow_flush, bool* needs_flush) {
     if (driver_can != nullptr) *driver_can = false;
+    if (needs_flush != nullptr) *needs_flush = false;
     if (from < 0 || to < 0 || from == to) return false;
 
     const auto it = g_pair_state.find({from, to});
     if (it != g_pair_state.end()) {
         if (driver_can != nullptr) *driver_can = it->second != PairState::Unavailable;
-        return it->second == PairState::Verified;
+        if (it->second == PairState::Verified) return true;
+        if (it->second == PairState::VerifiedFlush) {
+            if (needs_flush != nullptr) *needs_flush = true;
+            return allow_flush;
+        }
+        return false;
     }
 
     int can = 0;
@@ -287,7 +379,8 @@ bool enable_pair_locked(int from, int to, bool* driver_can) {
     }
 
     std::string reason;
-    if (!verify_peer_link(from, to, reason)) {
+    bool pair_flush = false;
+    if (!verify_peer_link(from, to, reason, pair_flush)) {
         disable_pair_both_ways_locked(from, to);
         basalt::log::warn(
             "basalt",
@@ -295,6 +388,16 @@ bool enable_pair_locked(int from, int to, bool* driver_can) {
             "(on Linux, the kernel option iommu=pt can fix the link)",
             from, to, reason.c_str());
         return false;
+    }
+
+    if (pair_flush) {
+        g_pair_state[{from, to}] = PairState::VerifiedFlush;
+        if (needs_flush != nullptr) *needs_flush = true;
+        basalt::log::warn(
+            "basalt",
+            "GPU %d -> GPU %d: MRd-flushed P2P enabled for flush-aware paths (%s; other callers use host memory)",
+            from, to, reason.c_str());
+        return allow_flush;
     }
 
     g_pair_state[{from, to}] = PairState::Verified;
@@ -306,7 +409,26 @@ bool enable_pair_locked(int from, int to, bool* driver_can) {
 bool enable_peer_access_pair(int from, int to) {
     if (from < 0 || to < 0 || from == to) return false;
     std::lock_guard<std::mutex> lk(g_p2p_mu);
-    return enable_pair_locked(from, to, nullptr);
+    return enable_pair_locked(from, to, nullptr, false, nullptr);
+}
+
+bool enable_peer_access_pair_flushed(int from, int to, bool* needs_flush) {
+    if (needs_flush != nullptr) *needs_flush = false;
+    if (from < 0 || to < 0 || from == to) return false;
+    std::lock_guard<std::mutex> lk(g_p2p_mu);
+    return enable_pair_locked(from, to, nullptr, true, needs_flush);
+}
+
+bool peer_dma_needs_flush(int from, int to) {
+    std::lock_guard<std::mutex> lk(g_p2p_mu);
+    const auto it = g_pair_state.find({from, to});
+    return it != g_pair_state.end() && it->second == PairState::VerifiedFlush;
+}
+
+bool peer_mrd_flush(const void* peer_ptr, uint32_t* local_sink, void* stream) {
+    if (peer_ptr == nullptr || local_sink == nullptr) return true;
+    const cudaError_t e = detail::launch_peer_mrd_flush(peer_ptr, local_sink, static_cast<cudaStream_t>(stream));
+    return e == cudaSuccess;
 }
 
 bool can_access_peer(int from, int to) {
@@ -322,7 +444,7 @@ int enable_peer_access(int n, int& tried) {
         for (int b = 0; b < n; ++b) {
             if (a == b) continue;
             bool driver_can = false;
-            (void) enable_pair_locked(a, b, &driver_can);
+            (void) enable_pair_locked(a, b, &driver_can, false, nullptr);
             if (driver_can) ++tried;
         }
     }

@@ -13,6 +13,7 @@
 #include "basalt/prefill/moe_mxfp8.hpp"
 #include "basalt/prefill/mx8_dense.hpp"
 #include "models/mistral5/kernels/prefill_tp2_ops.hpp"
+#include "models/mistral5/kv_stage.hpp"
 #include "models/mistral5/session_internal.hpp"
 
 #include <cublas_v2.h>
@@ -190,6 +191,7 @@ void lay_tp_pf_arena(const Mistral5Model& m, TpRankPf& p, int rows, bool need_xl
     const int64_t xb_sl_cap = sp ? sl_cap : std::min<int64_t>(R, 4096);
     p.xb_slice = (uint16_t*) a((size_t) xb_sl_cap * E * 2);
     p.blas_ws = a(kBlasWorkspace);
+    if (m.tail_bytes()) p.w.kv_stage = (uint8_t*) a(m.tail_bytes());
     if (sp) {
         p.sp_plane[0] = a(sp_plane_bytes(R, E));
         p.sp_plane[1] = a(sp_plane_bytes(R, E));
@@ -721,6 +723,7 @@ inline void warm_tp_exchange(Mistral5Model& m, TpRankPf& rk0, TpRankPf& rk1) {
         const cudaStream_t st = m.stream(r);
         const bk::TpSync& sync = m.tp_pf(r);
         cudaMemsetAsync(p.w.upd, 0, (size_t) W * E * 4, st);
+        tp_barrier(m.tp_dec(r), st);
         if (bk::tp_sliced_bf16_fits(sync, W, LT)) {
             const bk::TpSlicedBf16 sl = bk::tp_sliced_begin_bf16(p.w.upd, W, LT, sync, st);
             for (int s = 0; s < sl.slices; ++s) {
@@ -827,6 +830,44 @@ bool sliced_ar_step(const float* in_f32, const float* in_f32_2, float* scratch_x
         bk::tp_sliced_end(sl, sync, st);
         between();
         return false;
+    }
+}
+
+// Exact disjoint 50/50 staging count per rank if `d0`/`d1` main-layer residents per layer are evicted.
+inline void most_cold_after(const std::vector<int>& c0_l, const std::vector<int>& c1_l, int n_expert,
+                            int d0, int d1, int& m0, int& m1) {
+    m0 = m1 = 0;
+    for (size_t l = 0; l < c0_l.size(); ++l) {
+        const int a0 = std::max(0, c0_l[l] - d0), a1 = std::max(0, c1_l[l] - d1);
+        const int cold = n_expert - a0 - a1, diff = std::abs(a0 - a1);
+        const int st0 = a0 < a1 ? std::min(cold, diff) : 0, st1 = a1 < a0 ? std::min(cold, diff) : 0;
+        const int rem = cold - st0 - st1;
+        m0 = std::max(m0, st0 + (rem + 1) / 2);
+        m1 = std::max(m1, st1 + rem / 2);
+    }
+}
+
+// Predict the post-lend staging growth (128 MiB segments after idle MTP cache) so lend() finishes in one round.
+inline void predict_lend_needs(const std::vector<int>& c0_l, const std::vector<int>& c1_l, int n_expert, uint64_t slot,
+                               uint64_t own_b, uint64_t n0, uint64_t n1, uint64_t av0, uint64_t av1,
+                               uint64_t mm0, uint64_t mm1, uint64_t& e0, uint64_t& e1) {
+    const uint64_t av[2] = {av0, av1}, mm[2] = {mm0, mm1}, nl = (uint64_t) c0_l.size();
+    constexpr uint64_t kSeg = 128ull << 20;
+    e0 = n0; e1 = n1;
+    for (int it = 0; it < 3 && nl > 0; ++it) {
+        int d[2] = {0, 0};
+        for (int r = 0; r < 2; ++r) {
+            const uint64_t cur = r == 0 ? e0 : e1;
+            if (cur <= av[r] || cur - av[r] <= mm[r]) continue;
+            const uint64_t lend_b = ((cur - av[r] - mm[r] + kSeg - 1) / kSeg) * kSeg;
+            d[r] = (int) ((((lend_b + slot - 1) / slot) + nl - 1) / nl);
+        }
+        if (d[0] == 0 && d[1] == 0) break;
+        int pm0 = 0, pm1 = 0;
+        most_cold_after(c0_l, c1_l, n_expert, d[0], d[1], pm0, pm1);
+        const uint64_t next0 = own_b + 2 * (uint64_t) pm0 * slot, next1 = own_b + 2 * (uint64_t) pm1 * slot;
+        if (next0 == e0 && next1 == e1) break;
+        e0 = next0; e1 = next1;
     }
 }
 

@@ -56,6 +56,8 @@ struct TpSync {
     uint32_t* h_timeout = nullptr;  ///< mapped host [1], shared across both ranks
     uint32_t* d_abort = nullptr;    ///< device pointer to h_abort
     uint32_t* d_timeout = nullptr;  ///< device pointer to h_timeout
+    bool peer_dma_flush = false;    ///< true when cross-GPU DMA writes require an MRd flush before signaling peer
+    uint32_t* flush_sink = nullptr; ///< local VRAM [1] sink for core::peer_mrd_flush
 
     void* dma_bar = nullptr;        ///< the prompt pair's shared 2-rank host rendezvous (the sliced all-reduce's events)
 

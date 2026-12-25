@@ -9,11 +9,25 @@
 namespace basalt::core {
 
 /// Opts the ordered pair `from -> to` into CUDA peer access once per process and verifies data integrity over the
-/// link (`cudaMemcpyPeer` DMA in both directions plus direct UVA kernel read/write). If the integrity probe fails
-/// (e.g. silent PCIe/IOMMU corruption), peer access is immediately disabled for both directions of the pair, both
-/// directions are cached as unusable, and a warning is logged. Returns true iff verified peer access `from -> to`
-/// is active.
+/// link (`cudaMemcpyPeer` DMA in both directions plus direct UVA kernel read/write). If un-flushed peer DMA fails
+/// (e.g. cross-root-port posted-write bypass) but UVA read/write and `MRd`-flushed peer push both pass, the pair is
+/// cached as flush-required and stays disabled for un-flushed callers (`enable_peer_access_pair` / `can_access_peer`
+/// return false). If UVA or flushed push fails, peer access is immediately disabled for both directions and cached as
+/// unusable. Returns true iff un-flushed verified peer access `from -> to` is active.
 bool enable_peer_access_pair(int from, int to);
+
+/// Same as `enable_peer_access_pair`, but also accepts a pair whose un-flushed peer DMA failed while UVA read/write
+/// and `MRd`-flushed peer push passed. When returning true, `*needs_flush` is set to true iff callers must invoke
+/// `peer_mrd_flush` on the source stream after peer DMA writes before signaling the destination card.
+bool enable_peer_access_pair_flushed(int from, int to, bool* needs_flush);
+
+/// True iff ordered pair `from -> to` was verified as requiring `peer_mrd_flush` after peer DMA writes.
+bool peer_dma_needs_flush(int from, int to);
+
+/// Issues a single 4-byte volatile device read (`ld.volatile.global.u32`) from `peer_ptr` into `local_sink` on the
+/// current device's `stream`, forcing prior posted PCIe `MWr`s targeting the peer device to complete before any
+/// subsequent semaphore/event release. Returns false on CUDA launch failure.
+bool peer_mrd_flush(const void* peer_ptr, uint32_t* local_sink, void* stream);
 
 /// True iff ordered pair `from -> to` has verified peer access available. Returns false immediately for `from == to`,
 /// negative device indices, or when the pair previously failed verification. For an untested

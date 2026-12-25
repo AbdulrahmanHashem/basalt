@@ -1,6 +1,7 @@
 // src/core/loader.cpp - see loader.hpp.
 #include "basalt/core/loader.hpp"
 
+#include "basalt/core/card_link.hpp"
 #include "basalt/core/load_progress.hpp"
 #include "basalt/kernels/f16_bits.hpp"
 #include "basalt/log.hpp"
@@ -332,6 +333,7 @@ std::vector<Mirror> mirrors(const std::vector<LoadItem>& items) {
 struct DevState {
     cudaStream_t stream = nullptr;
     cudaEvent_t ev[2] = {nullptr, nullptr};
+    uint32_t* flush_sink = nullptr;
 };
 
 }  // namespace
@@ -373,6 +375,7 @@ struct Loader::Impl {
         for (auto& m : streams)
             for (auto& [d, s] : m) {
                 (void) cudaSetDevice(d);
+                if (s.flush_sink != nullptr) (void) cudaFree(s.flush_sink);
                 (void) cudaEventDestroy(s.ev[0]);
                 (void) cudaEventDestroy(s.ev[1]);
                 (void) cudaStreamDestroy(s.stream);
@@ -789,6 +792,7 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
     auto work = [&](int wi, const std::vector<Task>& tasks, std::atomic<size_t>& next) {
         Worker& w = *m.workers[(size_t) wi];
         std::map<int, DevState*> devs;   // the devices this round's copies of this worker went to
+        std::map<std::pair<int, int>, const void*> peer_flush_dst;
         bool pending[2] = {false, false};
         int pending_dev[2] = {0, 0};
         int turn = 0;
@@ -833,6 +837,8 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
                                            : cudaMemcpyPeerAsync((uint8_t*) it.dev + t.off, it.device, src, it.from_device,
                                                                  (size_t) t.len, ds->stream);
                 if (e != cudaSuccess) { fail(std::string("copy from device ") + std::to_string(it.from_device) + ": " + cudaGetErrorString(e)); break; }
+                if (it.host == nullptr && peer_dma_needs_flush(it.from_device, it.device))
+                    peer_flush_dst[{it.from_device, it.device}] = (uint8_t*) it.dev + t.off;
             } else if (it.host != nullptr && it.from != nullptr) {   // host memory to host memory
                 convert(it.conv, it.from + t.off, t.len, it.host + out_off);
             } else if (it.host != nullptr) {
@@ -885,6 +891,18 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         // every copy this worker issued is complete before the plan is
         for (auto& [d, s] : devs) {
             (void) cudaSetDevice(d);
+            for (const auto& [pair, dst_ptr] : peer_flush_dst) {
+                if (pair.first != d) continue;
+                if (s->flush_sink == nullptr && cudaMalloc(&s->flush_sink, sizeof(uint32_t)) != cudaSuccess) {
+                    fail(std::string("allocate MRd flush sink on device ") + std::to_string(d));
+                    break;
+                }
+                if (!peer_mrd_flush(dst_ptr, s->flush_sink, s->stream)) {
+                    fail(std::string("MRd flush from device ") + std::to_string(d) + ": " +
+                         cudaGetErrorString(cudaGetLastError()));
+                    break;
+                }
+            }
             const cudaError_t e = cudaStreamSynchronize(s->stream);
             if (e != cudaSuccess) fail(std::string("copy to device ") + std::to_string(d) + ": " + cudaGetErrorString(e));
         }

@@ -155,21 +155,16 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     };
 
     // Exact disjoint 50/50 staging count per rank: resident experts stay on their GPU, CPU experts balance to 256/256.
-    auto most_off_pair = [&](int& m0, int& m1) {
-        m0 = m1 = 0;
+    std::vector<int> c0_l((size_t) NL, 0), c1_l((size_t) NL, 0);
+    auto scan_res = [&] {
         for (int l = 0; l < NL; ++l) {
-            int c0 = 0, c1 = 0, st0 = 0, st1 = 0;
+            int c0 = 0, c1 = 0;
             for (int e = 0; e < NE; ++e) {
                 if (ex->resident_dev(0, l, e)) ++c0;
                 else if (ex->resident_dev(1, l, e)) ++c1;
             }
-            for (int e = 0; e < NE; ++e) {
-                if (ex->resident_dev(0, l, e) || ex->resident_dev(1, l, e)) continue;
-                if (c0 <= c1) { ++c0; ++st0; }
-                else          { ++c1; ++st1; }
-            }
-            m0 = std::max(m0, st0);
-            m1 = std::max(m1, st1);
+            c0_l[(size_t) l] = c0;
+            c1_l[(size_t) l] = c1;
         }
     };
 
@@ -195,7 +190,8 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
     uint64_t extra_need = target_extra_bytes(rows_, want_p);
     uint64_t own = rank_work_bytes(m_, rows_, need_xln, sp) + extra_need + kMargin;
     int most0 = 0, most1 = 0;
-    most_off_pair(most0, most1);
+    scan_res();
+    most_cold_after(c0_l, c1_l, NE, 0, 0, most0, most1);
     bool did_lend = false;
     for (int round = 0;; ++round) {
         const uint64_t need0 = own + 2 * (uint64_t) most0 * slot;
@@ -211,7 +207,11 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
         const uint64_t avail0 = free0 > floor ? free0 - floor : 0;
         const uint64_t avail1 = free1 > floor ? free1 - floor : 0;
         if (avail0 >= need0 && avail1 >= need1) break;
-        const bool lent = round < 8 && ex->lend(need0, need1, worker, /*allow_mtp=*/true);
+        uint64_t est0 = need0, est1 = need1;
+        predict_lend_needs(c0_l, c1_l, NE, slot, own, need0, need1, avail0, avail1,
+                           ex->mtp_mapped_bytes(0), ex->mtp_mapped_bytes(1), est0, est1);
+        const bool lent = round < 8 && (ex->lend(est0, est1, worker, /*allow_mtp=*/true) ||
+                                        ((est0 > need0 || est1 > need1) && ex->lend(need0, need1, worker, /*allow_mtp=*/true)));
         if (lent) did_lend = true;
         if (!lent && want_p > 1) {
             --want_p;
@@ -230,7 +230,8 @@ bool TpPromptPath::begin(int rows, bool& windows, std::string& err) {
             continue;
         }
         if (!lent) return fallback();
-        most_off_pair(most0, most1);
+        scan_res();
+        most_cold_after(c0_l, c1_l, NE, 0, 0, most0, most1);
     }
 
     // Unified pass_cap across BOTH GPUs from minimum spare VRAM above single-pass working set.
@@ -495,6 +496,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
         const bool fp8_ag = tp_->fp8_ag;
 
         try {
+            p.w.kv_stage_layer = -1;
             int first_moe_bi = -1;
             for (int i = 0; i < (int) blocks.size(); ++i)
                 if (blocks[(size_t) i].moe.layer >= 0) { first_moe_bi = i; break; }
@@ -751,7 +753,7 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                     shared_done = attn_did_sl && slice_shared;
                 } else {
                     const SdsaWeights& sw = b.sdsa;
-                    const SdsaCache& sc = caches[(size_t) b.state];
+                    SdsaCache sc = caches[(size_t) b.state];
                     const int64_t qd = (int64_t) g.n_head * g.head_dim, ld = sw.qkv.rows, kwr = sw.idx_kw.rows;
                     const int H = g.idx_heads;
                     mx8_pf(p, sw.qkv, w.xa, nr, w.proj, st);
@@ -764,6 +766,18 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
                     uint32_t* k_panels = nullptr;
                     float* q_panels = nullptr;
                     prepare_tp_idx_panels(g, w, sc, pos_end, w.qf, nr, H, nullptr, 0, k_panels, q_panels, st);
+                    const int64_t tail = pos_end - sc.resident;
+                    if (sc.pages && tail > 0) {
+                        tp_barrier(m_.tp_dec(rank), st);
+                        if (w.kv_stage && tail <= (int64_t) nr * g.top_k) {
+                            const int64_t first = w.kv_stage_layer == b.state ? w.kv_stage_end : 0;
+                            stage_kv_rows(w.kv_stage, rank == 0 ? sess.mapped_dev_ : sess.r1_.mapped_dev,
+                                          sess.layer_offset(b.state), kv_row_bytes(sc.fmt), first, tail, st);
+                            w.kv_stage_layer = b.state;
+                            w.kv_stage_end = tail;
+                            sc.staged = w.kv_stage;
+                        }
+                    }
                     const float scale = 1.0f / std::sqrt((float) g.head_dim);
                     const int attn_pass = nr > w.pass ? sdsa_pass_rows(w.pass, st, g.n_head, sc.fmt, true) : w.pass;
                     const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(attn_pass, w.score_cap / std::max<int64_t>(kb, 1)));
@@ -808,6 +822,8 @@ bool TpPromptPath::run_pass(Session& sess, const int32_t* tokens, int& rows, int
             };
 
             SpCtx c{m_, p, tp_->rk[1 - rank], rank, st, sync, bk::TpSpPlan{}, 0, 0, rgs, rgconv, caches};
+            c.mapped_dev = rank == 0 ? &sess.mapped_dev_ : &sess.r1_.mapped_dev;
+            c.kv_layer_step = (size_t) kKvPage * kv_row_bytes(m_.kv_fmt());
             if (sp && !sp_run_blocks(c, blocks, pf_start_bi, sp_plans, sp_kbs, sp_pos_ends, sync_stop, er)) return false;
             for (int bi = 0; !sp && bi < (int) blocks.size(); ++bi) {
                 if (sync_stop()) {

@@ -7,6 +7,7 @@
 // Each 32-element block along a row encodes as 32 signed INT8 codes (32 B) + 1 BF16 exact scale (2 B), cutting
 // P2P traffic relative to BF16 (1.0625 vs 2 B/elem) while preserving 7-bit mantissa precision and reusing the
 // existing TpSync sliced receive buffers with zero extra VRAM.
+#include "basalt/core/card_link.hpp"
 #include "basalt/kernels/tp_allreduce.hpp"
 #include "basalt/log.hpp"
 
@@ -289,6 +290,8 @@ TpSlicedBf16 tp_sliced_begin_bf16(const float* in_local, int rows, int row_elems
         const size_t bytes = (size_t) nr * (size_t) h * sizeof(uint16_t);
         cudaStreamWaitEvent(cp, static_cast<cudaEvent_t>(sync.sl_in_ev[s]), 0);
         cudaMemcpyAsync(peer_recv_sl + half_off, my_send_sl + half_off, bytes, cudaMemcpyDefault, cp);
+        if (sync.peer_dma_flush && sync.flush_sink != nullptr)
+            (void) basalt::core::peer_mrd_flush(peer_recv_sl + half_off, sync.flush_sink, cp);
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_sent_ev[s]), cp);
         const uint64_t post_ep = ep * (uint64_t) TpSync::kMaxSlices + (uint64_t) (s + 1);
         return detail::tp_dma_rendezvous(sync, 1, post_ep);
@@ -310,6 +313,8 @@ TpSlicedBf16 tp_sliced_begin_bf16(const float* in_local, int rows, int row_elems
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_sum_ev[s]), ss);
         cudaStreamWaitEvent(cp, static_cast<cudaEvent_t>(sync.sl_sum_ev[s]), 0);
         cudaMemcpyAsync(peer_recv_ag + half_off, my_send_ag + half_off, bytes, cudaMemcpyDefault, cp);
+        if (sync.peer_dma_flush && sync.flush_sink != nullptr)
+            (void) basalt::core::peer_mrd_flush(peer_recv_ag + half_off, sync.flush_sink, cp);
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_push_ev[s]), cp);
     }
     if (!detail::tp_dma_rendezvous(sync, 2, ep)) return p;
@@ -401,6 +406,8 @@ TpSlicedFp8 tp_sliced_begin_fp8(const float* in_local, int rows, int row_elems, 
         const Fp8SliceLayout lay = fp8_slice_layout(rows, row_elems, slices, s);
         cudaStreamWaitEvent(cp, static_cast<cudaEvent_t>(sync.sl_in_ev[s]), 0);
         cudaMemcpyAsync(peer_recv_sl + lay.off, my_send_sl + lay.off, lay.bytes, cudaMemcpyDefault, cp);
+        if (sync.peer_dma_flush && sync.flush_sink != nullptr)
+            (void) basalt::core::peer_mrd_flush(peer_recv_sl + lay.off, sync.flush_sink, cp);
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_sent_ev[s]), cp);
         const uint64_t post_ep = ep * (uint64_t) TpSync::kMaxSlices + (uint64_t) (s + 1);
         return detail::tp_dma_rendezvous(sync, 1, post_ep);
@@ -424,6 +431,8 @@ TpSlicedFp8 tp_sliced_begin_fp8(const float* in_local, int rows, int row_elems, 
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_sum_ev[s]), ss);
         cudaStreamWaitEvent(cp, static_cast<cudaEvent_t>(sync.sl_sum_ev[s]), 0);
         cudaMemcpyAsync(peer_recv_ag + lay.off, my_send_ag + lay.off, lay.bytes, cudaMemcpyDefault, cp);
+        if (sync.peer_dma_flush && sync.flush_sink != nullptr)
+            (void) basalt::core::peer_mrd_flush(peer_recv_ag + lay.off, sync.flush_sink, cp);
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_push_ev[s]), cp);
     }
     if (!detail::tp_dma_rendezvous(sync, 2, ep)) return p;
@@ -480,6 +489,11 @@ Fp8SliceLayout sp_slice_layout(const TpSpPlan& pl, int s) noexcept {
 }
 
 cudaEvent_t ev(void* e) { return static_cast<cudaEvent_t>(e); }
+
+inline void maybe_flush_peer(const TpSync& sync, const void* peer_dst, cudaStream_t st) {
+    if (sync.peer_dma_flush && sync.flush_sink != nullptr && peer_dst != nullptr)
+        (void) basalt::core::peer_mrd_flush(peer_dst, sync.flush_sink, st);
+}
 
 }  // namespace
 
@@ -556,6 +570,7 @@ TpSp tp_sp_begin(const TpSpPlan& plan, const float* in_local, const float* in_lo
             const Fp8SliceLayout lay = sp_slice_layout(plan, s);
             cudaStreamWaitEvent(cp, ev(sync.sl_in_ev[s]), 0);
             cudaMemcpyAsync(peer_recv + lay.off, my_send + lay.off, lay.bytes, cudaMemcpyDefault, cp);
+            maybe_flush_peer(sync, peer_recv + lay.off, cp);
             cudaEventRecord(ev(sync.sl_sent_ev[s]), cp);
         }
     }
@@ -581,9 +596,13 @@ void tp_sp_push(const TpSp& p, int s, const TpSpCopy* copies, int n, const TpSyn
     if (!p.live) return;
     cudaStreamWaitEvent(ps, ev(sync.peer_sl_used_ev), 0);
     cudaStreamWaitEvent(ps, ev(sync.sl_sum_ev[s]), 0);
+    const void* last_dst = nullptr;
     for (int i = 0; i < n; ++i)
-        if (copies[i].bytes > 0)
+        if (copies[i].bytes > 0) {
             cudaMemcpyAsync(copies[i].peer_dst, copies[i].src, copies[i].bytes, cudaMemcpyDefault, ps);
+            last_dst = copies[i].peer_dst;
+        }
+    maybe_flush_peer(sync, last_dst, ps);
     cudaEventRecord(ev(sync.sl_push_ev[s]), ps);
 }
 

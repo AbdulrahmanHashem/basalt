@@ -124,14 +124,17 @@ Command line `--name`; the Where column says which config block takes it.
 
 ### JSON Schema patterns
 
-The grammar converter supports a subset of regular expressions, anchored with `^` and `$`; a string
-field's `pattern` becomes a GBNF rule the model must satisfy. Supported: literal text, `.`,
-character classes with ranges and negation (`[a-z]`, `[^0-9]`), the shorthand classes `\d` (`[0-9]`),
-`\D`, `\w` (`[A-Za-z0-9_]`), `\W`, `\s` (the ASCII whitespace: space, tab, LF, VT, FF, CR) and `\S`,
-groups `(...)` and `(?:...)`, alternation `|`, and the quantifiers `*`, `+`, `?`, `{m,n}` (a trailing
-`?` is accepted and, the match being anchored, does not change which strings pass). The escapes
-`\n`, `\t`, `\r`, `\\`, `\"`, `\[`, `\]`, `\-`, `\xNN`, `\uNNNN` and `\UNNNNNNNN` name the character
-they spell. A shorthand also works inside a class (`[\d]` is `[0-9]`).
+The grammar converter supports a subset of regular expressions; a string field's `pattern` becomes
+a GBNF rule the model must satisfy. Full-string anchored patterns (`^...$`) match the whole value;
+unanchored and half-anchored patterns (`[0-9]+`, `^foo`, `bar$`) match as substrings per JSON Schema,
+wrapped in JSON-safe characters. Supported: literal text, `.`, character classes with ranges and
+negation (`[a-z]`, `[^0-9]`), the shorthand classes `\d` (`[0-9]`), `\D`, `\w` (`[A-Za-z0-9_]`),
+`\W`, `\s` (the ASCII whitespace: space, tab, LF, VT, FF, CR) and `\S`, groups `(...)` and `(?:...)`,
+alternation `|`, and the quantifiers `*`, `+`, `?`, `{m,n}` (a trailing `?` is accepted and does not
+change which strings pass). The escapes `\n`, `\t`, `\r`, `\f`, `\v`, lone `\0`, `\/`, `\\`, `\"`,
+`\[`, `\]`, `\-`, `\xNN`, `\uNNNN` and `\UNNNNNNNN` name the character they spell (and inside `[...]`,
+`\b` names backspace and escaped regex metacharacters match literally). A shorthand also works inside
+a class (`[\d]` is `[0-9]`).
 
 The pattern matches the decoded string value; the grammar rule matches its JSON encoding. Printable
 characters appear raw; `"`, `\` and the control characters appear as their JSON escapes (`\"`, `\\`,
@@ -140,9 +143,12 @@ pattern string therefore always stays inside its quotes and always decodes to va
 negated classes cannot swallow the closing quote or a separator, and a raw control byte can never
 appear inside the string.
 
+Negated shorthand also works inside character classes. Top-level alternation is supported with outer anchors
+(for example `^A|B|C|D$`), with each alternative anchored (for example `^foo$|^bar$` or `^foo|^bar$`), and
+unanchored; anchors inside groups remain unsupported.
+
 Not supported: the word-boundary assertions `\b` and `\B`, the lookaround forms `(?=`, `(?!`, `(?<=`
-and `(?<!`, an anchor inside the pattern, an unanchored pattern, and a negated shorthand (`\D`, `\W`,
-`\S`) inside a character class.
+and `(?<!`, and an anchor inside a group.
 
 If the converter meets a pattern outside this subset it accepts any string for that field and logs a
 warning once per grammar (`basalt grammar: warning: unsupported JSON Schema pattern ...`). The request
@@ -172,7 +178,7 @@ namespace, supply its `namespace` alongside its `name`. The server offers only t
 | --- | --- | --- | --- | --- |
 | `max-context` | entry or engine | tokens | 8192 | Longest context. Every slot reaches it. The KV cache grows with it. |
 | `kv` | entry or engine | Flash-Next and Qwen4-35B-A3B: `fp16`, `int8`, `nvfp4`, `k8v4`, `k8v5` (experimental); DeepSeek: `fp8`, `fp16`; Qwen3.8-27B: `fp16`, `int8`, `nvfp4`, `k8v5` (experimental); Qwen3.6-35B-A3B: `fp16`, `int8`, `nvfp4`, `k8v5` (experimental); Hy4-flash: `fp16`, `fp8`, `f32`; Inkling 2 Mini: `fp16`, `fp8`, `int8`, `nvfp4`; ERNIE-5.5-Flash: `fp8`, `fp16`; Gemma 4: `fp16`, `fp8`; Mistral 5 Nano: `fp8`, `int8`; Muse Glimmer 1.5: `fp16`, `fp8`, `int8`, `nvfp4` | Flash-Next `fp16`, Qwen4-35B-A3B `fp16`, DeepSeek `fp8`, Qwen3.8-27B `fp16`, Qwen3.6-35B-A3B `fp16`, Hy4-flash `fp16`, Inkling 2 Mini `fp16`, ERNIE-5.5-Flash `fp8`, Gemma 4 `fp16`, Mistral 5 Nano `fp8`, Muse Glimmer 1.5 `fp16` | KV storage. Qwen3.8-27B: `int8` takes about half of `fp16`'s memory per position, `nvfp4` about a quarter, on one card and not with `kv-resident` ([guide](../models/qwen38-27b.md#memory)). Flash-Next and Qwen4-35B-A3B: `int8` halves VRAM (recommended for Qwen4-35B-A3B; `fp16`, `int8` and `nvfp4` are the measured values, [guide](../models/qwen4-35b-a3b.md#memory-and-cards)); `nvfp4` is 4-bit after rotation (E2M1 codes with an E4M3 scale per 16 values), about half of `int8`'s memory, and shares windows resident or streamed; `k8v4` keeps K int8 and V 4-bit (816 bytes per cell against `int8`'s 1,056); `k8v5` rotates both sides and packs K as Q8_0 and V as Q5_1 (Flash-Next 928 bytes per cell, 45.3% of fp16; Qwen3.8-27B 29 KiB per position against `int8`'s 33; Qwen3.6-35B-A3B 9.1 KiB against 10.3); `k8v4` does not run with `kv-resident`, and `k8v5` keeps every cell on one card. DeepSeek: `fp8` rounds as the model's reference (FP8 window rows, FP4 compressed rows and index keys, 920 bytes per position); `fp16` keeps the unrounded values (3,200 bytes per position). Hy4-flash: `fp8` stores the sparse layers' latent rows as FP8, `f32` keeps them in fp32 (twice `fp16`'s memory). Inkling 2 Mini: `fp8` halves the full-attention caches (E4M3, unit scale), `int8` stores signed 8-bit codes with an fp16 scale per 64 channels (18 KiB per position), and `nvfp4` stores E2M1 codes with an E4M3 scale per 16 channels on the 8 full-attention visits (10 KiB per position; fixed sliding-window rings stay FP8; [guide](../models/inkling2.md#memory)). ERNIE-5.5-Flash: `fp8` stores compressed HCA rows (128:1), FP8 MLA-DSA latent rows and MXFP4 indexer keys (~4.5 KB per position vs. ~8.7 KB in `fp16`; [guide](../models/ernie55.md#memory)). Gemma 4: `fp8` stores the attention caches as unit-scale E4M3 ([guide](../models/gemma4.md)). Muse Glimmer 1.5: `int8` stores signed 8-bit codes with an fp16 scale per 64 channels (272 bytes per position and layer against `fp16`'s 512), `fp8` unit-scale E4M3, `nvfp4` Meta's recipe: the 13 global layers store E2M1 codes with an E4M3 scale per 16 channels (144 bytes per position and layer) and the 39 window layers keep fp16 ([guide](../models/museglimmer.md#memory)). Mistral 5 Nano: `fp8` stores the sparse attention's rows as the release does (E4M3 with a power-of-two scale per 128 channels, 528 bytes per position and layer), `int8` the same rows as signed 8-bit codes with a scale per 128 channels. A model refuses another model's values, naming the accepted ones; `/v1/models` lists them per model as `kv` ([models](models.md#requests-and-turns)). |
-| `kv-resident` | entry or engine | cells (Flash-Next and Qwen4-35B-A3B: min 20,480; from 10 verify rows, 2,056 cells a row), `host` or `auto` (Muse Glimmer 1.5), or `0` | 0 | Qwen3.8-Flash-Next, Qwen4-35B-A3B and Qwen3.8-27B: keep N cells of KV in VRAM and the rest in pinned RAM (`int8`, `k8v5` and `nvfp4` slots share batch windows on Flash-Next/Qwen4-35B-A3B; Qwen3.8-27B keeps the first N positions on the card and reads the rest over the bus, [guide](../models/qwen38-27b.md#memory)). Muse Glimmer 1.5: `host` backs the 13 global layers' elastic KV cache cells with NVIDIA host NUMA VMM (pinned host RAM mapped into the GPU) while keeping the sliding-window rings in VRAM; `auto` keeps as many global layers in VRAM as fit and spills only the overflow to host NUMA VMM; numeric N > 0 is refused. |
+| `kv-resident` | entry or engine | cells (Flash-Next and Qwen4-35B-A3B: min 20,480; from 10 verify rows, 2,056 cells a row), `host` or `auto` (Muse Glimmer 1.5), or `0` | 0 | Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.8-27B and Mistral 5 Nano: keep N cells of KV in VRAM and the rest in pinned RAM (`int8`, `k8v5` and `nvfp4` slots share batch windows on Flash-Next/Qwen4-35B-A3B; Qwen3.8-27B keeps the first N positions on the card and reads the rest over the bus, [guide](../models/qwen38-27b.md#memory); Mistral 5 Nano keeps all index keys on the card and reads only selected K/V rows from RAM during decode, [guide](../models/mistral5.md#memory)). Muse Glimmer 1.5: `host` backs the 13 global layers' elastic KV cache cells with NVIDIA host NUMA VMM (pinned host RAM mapped into the GPU) while keeping the sliding-window rings in VRAM; `auto` keeps as many global layers in VRAM as fit and spills only the overflow to host NUMA VMM; numeric N > 0 is refused. |
 | `kv-disk` | entry or engine | directory | none (off) | Qwen3.8-Flash-Next and Qwen4-35B-A3B. Back streamed K/V blocks on disk in `DIR` (unbuffered `DirectFile` I/O), keeping only VRAM resident slots, compact scales, and a small staging ring in RAM. Supports `--kv int8` (codes + scales) and unquantized `--kv fp16` (raw FP16 blocks). Requires an explicit positive `--kv-resident N` (min 20,480; from 10 verify rows, 2,056 cells a row), and a single active conversation. |
 | `rope-scaling` | entry or engine | `none`, `linear`, `yarn` | model's, else `none` | Flash-Next and Qwen3.8-27B. Extend past the trained length (Qwen3.8-27B: `--max-context` up to 262,144 x `rope-scale`). Fixed for the run, and it changes every position's rotation, short prompts too ([precision](../precision/qwen38-27b.md#context-past-262144)). |
 | `rope-scale` | entry or engine | number | model's, else 1 | Flash-Next and Qwen3.8-27B. Factor for `linear` and `yarn`. |

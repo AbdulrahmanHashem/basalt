@@ -2,6 +2,8 @@
 // products' inner dimension, or whole), the experts' store, the attach, the draft head's spare rows and the pair's sync
 // recovery.
 #include "models/mistral5/model.hpp"
+#include "basalt/core/device_take.hpp"
+#include "basalt/model/batch_rows.hpp"
 
 #include "models/mistral5/prompt.hpp"
 #include "models/mistral5/session_internal.hpp"
@@ -63,44 +65,6 @@ void add_dev_peer(core::LoadPlan& reads, const void* src, int from_device, uint6
 }
 
 }  // namespace
-
-void Mistral5Model::tp_abort_all() {
-    tp_gate_.abort();
-    for (auto* p : {tp_dec_, tp_lat_, tp_mtp_, tp_pf_}) if (p[0].valid()) bk::tp_sync_abort(p[0]);
-}
-
-bool Mistral5Model::tp_timed_out_any() const {
-    for (const auto* p : {tp_dec_, tp_lat_, tp_mtp_, tp_pf_})
-        if (p[0].valid() && (bk::tp_sync_timed_out(p[0]) || bk::tp_sync_timed_out(p[1]))) return true;
-    return false;
-}
-
-bool Mistral5Model::tp_recover_all(int wait_ms, std::string& err) {
-    tp_abort_all();
-    bool ok = true;
-    auto rec = [&](const char* name, bk::TpSync pair[2]) {
-        if (!pair[0].valid()) return;
-        std::string e;
-        if (!bk::tp_sync_recover(pair, wait_ms, e)) {
-            ok = false;
-            if (!err.empty()) err += "; ";
-            err += std::string(name) + ": " + e;
-        }
-    };
-    rec("decode", tp_dec_);
-    rec("latent", tp_lat_);
-    rec("drafter", tp_mtp_);
-    rec("prompt", tp_pf_);
-    if (ok) tp_gate_.reset();
-    return ok;
-}
-
-void Mistral5Model::tp_recover_or_exit(int wait_ms) {
-    std::string e;
-    if (tp_recover_all(wait_ms, e)) return;
-    basalt::log::error("basalt tensor", "%s; exiting", e.c_str());
-    basalt::platform::hard_exit(1);
-}
 
 bool Mistral5Model::small_rep_tp2(const std::string& name, uint64_t floats, core::LoadPlan& reads, int file,
                                   const float*& p0, const float*& p1, std::string& err) {
@@ -541,8 +505,17 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     std::string err;
     const Geometry& g = pack_.geo;
     if (req.gpus.cards.size() != 2) return fail("--gpu-mode tensor requires exactly 2 GPUs");
-    if (req.sessions > 1) return fail("--gpu-mode tensor supports --max-running 1 only");
-    if (req.vision) return fail("--gpu-mode tensor does not support --vision");
+    if (req.sessions > basalt::kernels::kWindowSegsMax)
+        return fail("--max-running " + std::to_string(req.sessions) + " exceeds maximum " +
+                    std::to_string(basalt::kernels::kWindowSegsMax));
+    slots_ = std::max(1, req.sessions);
+    if (req.vision) {
+        if (!g.vision) return fail("--vision: the pack has no image encoder");
+        if (!vis_.stage(pack_, fd_, err)) return fail("vision: " + err);
+        basalt::log::info("basalt mistral5",
+                          "image encoder (tp2): %.2f GiB staged in page-locked RAM, a picture takes %.2f GiB of GPU 0 while read",
+                          (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB);
+    }
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
@@ -567,10 +540,13 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     // Allocate decode (and MTP) TpSync pairs up front so their mailboxes are accounted for in free VRAM.
     // Decode max_f32_elems = 131072 (>= 65536 enables head top-k inbox; holds up to 32 rows x (3072 + 768) = 122880 floats).
     // Side-stream latent AR sync (tp_lat_) holds up to 32 rows x 768 = 24576 floats (128 KiB/card).
-    if (!bk::tp_sync_alloc(tp_dec_, device_, dev1_, 131072, 0, tp_link_, err)) return fail(err);
-    if (!bk::tp_sync_alloc(tp_lat_, device_, dev1_, 32768, 0, tp_link_, err)) return fail(err);
+    const int64_t dec_elems = slots_ > 1 ? 524288 : 131072;
+    const int64_t lat_elems = slots_ > 1 ? 131072 : 32768;
+    if (!bk::tp_sync_alloc(tp_dec_, device_, dev1_, dec_elems, 0, tp_link_, err)) return fail(err);
+    if (!bk::tp_sync_alloc(tp_lat_, device_, dev1_, lat_elems, 0, tp_link_, err)) return fail(err);
     const bool want_mtp = g.mtp_layers > 0 && req.spec >= 2;
-    if (want_mtp && !bk::tp_sync_alloc(tp_mtp_, device_, dev1_, 4096, 0, tp_link_, err)) return fail(err);
+    const int64_t mtp_elems = slots_ > 1 ? 131072 : 4096;
+    if (want_mtp && !bk::tp_sync_alloc(tp_mtp_, device_, dev1_, mtp_elems, 0, tp_link_, err)) return fail(err);
 
     const int64_t E = g.n_embd, V = g.n_vocab;
     // Token embedding MUST reside in portable mapped host RAM so both GPUs read it directly.
@@ -712,9 +688,17 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     }
 
     // one slot: its verification window (kSoloRows drafting kMaxDrafts) sizes the head's rows
-    slots_ = 1;
+    if (req.kv_resident < 0) return fail("--kv-resident must be >= 0");
+    const Sizing sz = size_start(g, kv_, mtp_, drafts_, want, req, pack_.experts, 0);
+    slots_ = std::max(1, req.sessions);
     batch_rows_ = 0;
-    verify_rows_ = verify_window_rows(req, drafts_);
+    verify_rows_ = sz.verify_rows;
+    resident_ = sz.resident;
+    if (resident_ < want) {
+        const uint64_t kv_bytes = g.sdsa_layers() * kv_row_bytes(kv_) + (mtp_ ? kv_row_bytes(KvFmt::Bf16) : 0);
+        basalt::log::info("basalt mistral5", "KV streaming (tensor): first %lld positions on card, %.2f MiB per shared mapped page",
+                          (long long) resident_, (double) (kv_bytes * kKvPage) / 1048576.0);
+    }
     // the main head's 2-bit verify proxy, split as the head is
     const bool want_vhead = bk::mx_vhead_supported((int) E, (int) head_[0].rows, verify_rows_) &&
                             bk::mx_vhead_supported((int) E, (int) head_[1].rows, verify_rows_);
@@ -765,20 +749,25 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     program::log_vram_reserve("basalt mistral5", reserve);
     reserve_mib_ = reserve.mib;
 
-    // KV pool on each rank: replicated tiny MQA KV+idx cells + halved GDP states (skipping logits from VMM fixed region).
-    const uint64_t cells = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) want + (4ull << 20);
-    const uint64_t slot_fixed = tp_slot_bytes(local_geo_, mtp_, verify_rows_);
+    batch_rows_ = slots_ > 1 ? std::max(kRows, model::batch_window_rows(slots_, drafts_ + 1, kBatchCap)) : 0;
+    // KV pool on each rank: index keys + resident K/V prefix + halved GDP states (logits outside VMM).
+    const uint64_t kv_bytes = g.sdsa_layers() * kv_row_bytes(kv_) + (mtp_ ? kv_row_bytes(KvFmt::Bf16) : 0);
+    const int64_t offload = std::max<int64_t>(0, want - resident_);
+    const uint64_t cells = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) want - kv_bytes * (uint64_t) offload + (4ull << 20);
+    const uint64_t tail_cache = resident_ < want ? (uint64_t) slots_ * kv_tail_cache_bytes(g.sdsa_layers(), kv_, mtp_) : 0;
+    const uint64_t slot_fixed = tp_slot_bytes(local_geo_, mtp_, verify_rows_) * (uint64_t) slots_;
     kv_pool_[0].pool.set_budget(cells + slot_fixed + (4ull << 20));
     kv_pool_[1].pool.set_budget(cells + slot_fixed + (4ull << 20));
-    const uint64_t logits_r0 = (uint64_t) verify_rows_ * (uint64_t) (V % 256 ? V : V + V / 2) * 4;   // striped: + r0_logits_
-    const uint64_t logits_r1 = (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
-    const uint64_t scratch_b0 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/true, /*need_draft_screen=*/true,
+    const uint64_t logits_r0 = (uint64_t) slots_ * (uint64_t) verify_rows_ * (uint64_t) (V % 256 ? V : V + V / 2) * 4;
+    const uint64_t logits_r1 = (uint64_t) slots_ * (uint64_t) verify_rows_ * (uint64_t) (V / 2) * 4;
+    const uint64_t batch_r0_extra = (batch_rows_ > 0 && bk::tp_head_striped(V)) ? (uint64_t) batch_rows_ * (uint64_t) (V / 2) * 4 : 0;
+    const uint64_t scratch_b0 = batch_bytes(local_geo_, batch_rows_, verify_rows_, want, /*need_lp=*/true, /*need_draft_screen=*/true,
+                                            /*need_draft_logits=*/false) + batch_r0_extra;
+    const uint64_t scratch_b1 = batch_bytes(local_geo_, batch_rows_, verify_rows_, want, /*need_lp=*/false, /*need_draft_screen=*/true,
                                             /*need_draft_logits=*/false);
-    const uint64_t scratch_b1 = batch_bytes(local_geo_, 0, verify_rows_, want, /*need_lp=*/false, /*need_draft_screen=*/true,
-                                            /*need_draft_logits=*/false);
-    const uint64_t vhead_scr_b = (vproxy_[0] && vproxy_[1]) ? (uint64_t) bk::mx_vhead_scratch_bytes() : 0;
-    const uint64_t need0 = cells + slot_fixed + logits_r0 + scratch_b0 + vhead_scr_b + kModuleRoom;
-    const uint64_t need1 = cells + slot_fixed + logits_r1 + scratch_b1 + vhead_scr_b + kModuleRoom;
+    const uint64_t vhead_scr_b = (vproxy_[0] && vproxy_[1]) ? (uint64_t) bk::mx_vhead_scratch_bytes() * (uint64_t) slots_ : 0;
+    const uint64_t need0 = cells + slot_fixed + tail_cache + logits_r0 + scratch_b0 + vhead_scr_b + kModuleRoom;
+    const uint64_t need1 = cells + slot_fixed + tail_cache + logits_r1 + scratch_b1 + vhead_scr_b + kModuleRoom;
 
     if (need0 + (uint64_t) reserve.mib * kMiB > free0 || need1 + (uint64_t) reserve.mib * kMiB > free1) {
         return {model::Status::Error,
@@ -795,35 +784,23 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     stage_experts_ = g.n_expert;
 
     TpExpertStore::Config ecfg;
-    ecfg.dev0 = device_;
-    ecfg.dev1 = dev1_;
-    ecfg.n_layers = (int) pack_.experts.size();
-    ecfg.n_moe = g.n_moe;
-    ecfg.n_expert = g.n_expert;
-    ecfg.top_k = g.n_used;
-    ecfg.n_latent = g.n_latent;
-    ecfg.n_ff_exp = g.n_ff_exp;
-    ecfg.clamp = g.clamp;
-    ecfg.window_rows = window_rows();
-    ecfg.slot_bytes = slot;
-    ecfg.fd = fd_;
-    ecfg.path = req.paths.front();
-    ecfg.experts_range = pack_.experts_range;
-    ecfg.layers = pack_.experts;
+    ecfg.dev0 = device_; ecfg.dev1 = dev1_;
+    ecfg.n_layers = (int) pack_.experts.size(); ecfg.n_moe = g.n_moe;
+    ecfg.n_expert = g.n_expert; ecfg.top_k = g.n_used;
+    ecfg.n_latent = g.n_latent; ecfg.n_ff_exp = g.n_ff_exp; ecfg.clamp = g.clamp;
+    ecfg.window_rows = window_rows(); ecfg.slot_bytes = slot;
+    ecfg.fd = fd_; ecfg.path = req.paths.front();
+    ecfg.experts_range = pack_.experts_range; ecfg.layers = pack_.experts;
     ecfg.expert_profile = req.expert_profile;
-    ecfg.pool_workers = req.pool_workers;
-    ecfg.pool_affinity = req.pool_affinity;
+    ecfg.pool_workers = req.pool_workers; ecfg.pool_affinity = req.pool_affinity;
     ecfg.pool_affinity_given = req.pool_affinity_given;
-    ecfg.vram_reserve_mib = reserve_mib_;
-    ecfg.expert_cache = req.expert_cache;
-    ecfg.diag_tier_vram = req.diag_tier_vram;
-    ecfg.resident_budget = req.resident_budget;
-    ecfg.host_staging = TpPromptPath::host_bytes(verify_rows_);
+    ecfg.vram_reserve_mib = reserve_mib_; ecfg.expert_cache = req.expert_cache;
+    ecfg.diag_tier_vram = req.diag_tier_vram; ecfg.resident_budget = req.resident_budget;
+    ecfg.host_staging = TpPromptPath::host_bytes(verify_rows_) + sz.host_tail;
     ecfg.diag_tier_frozen = req.diag_tier_frozen;
-    // Automatic copies can use the unbacked KV tail past the default context; Session::ensure_tp2 lends segments back
-    // as the conversation grows (matching one-card ExpertTier).
+    // Automatic copies use the unbacked KV tail when fully resident; Session::ensure_tp2 lends it back.
     uint64_t lendable = 0;
-    if (want > kDefaultContext && req.expert_cache <= 0 && !req.resident_budget &&
+    if (resident_ == want && want > kDefaultContext && req.expert_cache <= 0 && !req.resident_budget &&
         !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
         lendable = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) (want - kDefaultContext);
     ecfg.need_r0 = need0 - lendable;
@@ -834,6 +811,8 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
         ecfg.profile_layer_lo = 0;
     }
 
+    // Shared portable tail pages grow after load; leave their RAM free when checking RAM fit.
+    reads.planned_ram_bytes += sz.host_tail;
     tp_experts_ = std::make_unique<TpExpertStore>();
     if (!tp_experts_->open(ecfg, *tp_worker_, reads, err)) return fail(err);
 
@@ -864,13 +843,37 @@ bool Mistral5Model::shared_init_tp2(std::string& err) {
         }
         batch_[r] = std::make_unique<BatchScratch>();
         bk::moe_plan_warm(pack_.geo.n_expert);
-        return batch_init(*batch_[r], local_geo_, 0, verify_rows_, ctx_, 1, mtp_, er, /*need_lp=*/r == 0,
-                          /*need_draft_screen=*/true, /*need_draft_logits=*/false);
+        if (!batch_init(*batch_[r], local_geo_, batch_rows_, verify_rows_, ctx_, slots_, mtp_, er, /*need_lp=*/r == 0,
+                        /*need_draft_screen=*/true, /*need_draft_logits=*/false))
+            return false;
+        if (batch_rows_ > 0) {
+            bool bok = true;
+            batch_[r]->keep0_d = (int32_t*) core::device_take(batch_[r]->bufs, sizeof(int32_t), bok);
+            if (bok) cudaMemset(batch_[r]->keep0_d, 0, sizeof(int32_t));
+            if (r == 0 && bok && bk::tp_head_striped(pack_.geo.n_vocab))
+                batch_[0]->r0_logits = (float*) core::device_take(batch_[0]->bufs, (size_t) batch_rows_ * (size_t) head_[0].rows * 4, bok);
+            if (!bok) { er = "out of device memory for tensor-mode batch logits"; return false; }
+        }
+        return true;
     };
     tp_worker_->run_pair([&] { ok0 = init_rank(0, e0); }, [&] { ok1 = init_rank(1, e1); });
     if (!ok0 || !ok1) {
         err = !ok0 ? e0 : e1;
         return false;
+    }
+    if (batch_rows_ > 0 && tp_link_ != bk::TpLink::P2P) {
+        const size_t hb = (size_t) batch_rows_ * (size_t) head_[1].rows * 4;
+        if (cudaHostAlloc((void**) &batch_[0]->r1_logits_host, hb, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostGetDevicePointer((void**) &batch_[0]->r1_logits_dev0, batch_[0]->r1_logits_host, 0) != cudaSuccess) {
+            err = "cannot map host buffer for tensor-mode batch logits";
+            return false;
+        }
+        bool dp1 = false;
+        tp_worker_->run([&] { dp1 = cudaHostGetDevicePointer((void**) &batch_[0]->r1_logits_dev1, batch_[0]->r1_logits_host, 0) == cudaSuccess; });
+        if (!dp1) {
+            err = "cannot map rank 1 host pointer for tensor-mode batch logits";
+            return false;
+        }
     }
     tp_prompt_ = std::make_unique<TpPromptPath>(*this);
     return tp_prompt_->init(err);
@@ -936,10 +939,13 @@ model::Result Mistral5Model::attach_tp2(std::vector<std::unique_ptr<model::Model
     if (!dp0 || !dp1) return {model::Status::Error, "mistral5: " + (!dp0 ? de0 : de1)};
 
     if (!shared_init_tp2(err)) return {model::Status::Error, "mistral5: " + err};
-    auto s = make_session(*this, err);
-    if (!s) return {model::Status::Error, "mistral5: " + err};
-    sessions.push_back(std::move(s));
-    if (model::Result r = sessions.front()->prepare(); !r.ok()) return r;
+    for (int i = 0; i < slots_; ++i) {
+        auto s = make_session(*this, err);
+        if (!s) return {model::Status::Error, "mistral5: " + err};
+        sessions.push_back(std::move(s));
+    }
+    for (auto& s : sessions)
+        if (model::Result r = s->prepare(); !r.ok()) return r;
     return {};
 }
 

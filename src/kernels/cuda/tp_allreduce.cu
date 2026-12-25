@@ -259,6 +259,11 @@ tp_sliced_sum_f32_kernel(const float* __restrict__ in_local, const float* __rest
     }
 }
 
+inline void maybe_flush_peer(const TpSync& sync, const void* peer_dst, cudaStream_t st) {
+    if (sync.peer_dma_flush && sync.flush_sink != nullptr && peer_dst != nullptr)
+        (void) basalt::core::peer_mrd_flush(peer_dst, sync.flush_sink, st);
+}
+
 // the FP32 all-gather variant's begin: per slice, the reduce-scatter's `posted` rendezvous, then the sum and push
 bool sliced_begin_f32_impl(const float* in_local, float* out, float* my_recv_ag, float* peer_recv_ag,
                        int rows, int row_elems, int slices, const TpSync& sync, void* stream,
@@ -295,6 +300,7 @@ bool sliced_begin_f32_impl(const float* in_local, float* out, float* my_recv_ag,
         cudaMemcpy2DAsync(peer_recv_ag + half_off, (size_t) h * sizeof(float), out + off + my_c0,
                           (size_t) row_elems * sizeof(float), (size_t) h * sizeof(float), (size_t) nr,
                           cudaMemcpyDefault, cp);
+        maybe_flush_peer(sync, peer_recv_ag + half_off, cp);
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_push_ev[sl]), cp);
     };
     for (int s = 0; s < slices; ++s) {
@@ -307,6 +313,7 @@ bool sliced_begin_f32_impl(const float* in_local, float* out, float* my_recv_ag,
         cudaMemcpy2DAsync(sync.peer_recv_sl + half_off, (size_t) h * sizeof(float), in_local + src_off,
                           (size_t) row_elems * sizeof(float), (size_t) h * sizeof(float), (size_t) nr,
                           cudaMemcpyDefault, cp);
+        maybe_flush_peer(sync, sync.peer_recv_sl + half_off, cp);
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_sent_ev[s]), cp);
         if (s > 0) enqueue_push(s - 1);
         const uint64_t post_ep = ep * (uint64_t) TpSync::kMaxSlices + (uint64_t) (s + 1);
@@ -349,8 +356,9 @@ bool tp_link_choose(int dev0, int dev1, const std::string& force, TpLink& link, 
         link = TpLink::Host;
         return true;
     }
-    const bool c01 = basalt::core::can_access_peer(dev0, dev1);
-    const bool c10 = basalt::core::can_access_peer(dev1, dev0);
+    bool f01 = false, f10 = false;
+    const bool c01 = basalt::core::enable_peer_access_pair_flushed(dev0, dev1, &f01);
+    const bool c10 = basalt::core::enable_peer_access_pair_flushed(dev1, dev0, &f10);
     const bool p2p = c01 && c10;
     if (force == "p2p") {
         if (!p2p) {
@@ -422,12 +430,14 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
     for (int r = 0; r < 2 && ok; ++r) {
         const basalt::core::OnDevice on(devs[r]);
         if (!host && dev0 != dev1) {
-            if (!basalt::core::enable_peer_access_pair(devs[r], devs[1 - r])) {
+            bool fl = false;
+            if (!basalt::core::enable_peer_access_pair_flushed(devs[r], devs[1 - r], &fl)) {
                 err = "tp_sync_alloc: verified peer access unavailable between GPU " + std::to_string(devs[r]) +
                       " and GPU " + std::to_string(devs[1 - r]);
                 ok = false;
                 break;
             }
+            pair[r].peer_dma_flush = fl;
         }
         auto dp = [&](void* hp) -> void* {
             void* d = nullptr;
@@ -477,6 +487,7 @@ bool tp_sync_alloc(TpSync pair[2], int dev0, int dev1, int max_f32_elems, int64_
             if (ok && head && r == 0)
                 ok = cudaMalloc(&s.my_head_topk, topk_bytes) == cudaSuccess &&
                      cudaMemset(s.my_head_topk, 0, topk_bytes) == cudaSuccess;
+            if (ok && s.peer_dma_flush) ok = cudaMalloc(&s.flush_sink, sizeof(uint32_t)) == cudaSuccess;
         }
         ok = ok &&
              cudaMalloc(&s.my_epoch, sizeof(uint64_t)) == cudaSuccess &&
@@ -586,6 +597,7 @@ void tp_sync_free(TpSync pair[2]) {
             if (pair[r].head_arrive) cudaFree(pair[r].head_arrive);
             if (pair[r].head_r0_arg) cudaFree(pair[r].head_r0_arg);
             if (pair[r].head_row_arr) cudaFree(pair[r].head_row_arr);
+            if (pair[r].flush_sink) cudaFree(pair[r].flush_sink);
         }
         pair[r] = TpSync{};
     }
@@ -789,6 +801,7 @@ TpSliced tp_sliced_begin(const float* in_local, uint16_t* out16, int rows, int r
         cudaMemcpy2DAsync(sync.peer_recv_sl + dst_off, (size_t) h * sizeof(float), in_local + src_off,
                           (size_t) row_elems * sizeof(float), (size_t) h * sizeof(float), (size_t) nr, cudaMemcpyDefault,
                           cp);
+        maybe_flush_peer(sync, sync.peer_recv_sl + dst_off, cp);
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_sent_ev[s]), cp);
     }
     // `posted` counts in slice steps (ep * kMaxSlices + slice), the scale the per-slice variants post on, so the
@@ -820,6 +833,7 @@ TpSliced tp_sliced_begin(const float* in_local, uint16_t* out16, int rows, int r
         cudaMemcpy2DAsync(sync.peer_recv_ag + half_off, (size_t) h * sizeof(uint16_t), out16 + off + my_c0,
                           (size_t) row_elems * sizeof(uint16_t), (size_t) h * sizeof(uint16_t), (size_t) nr,
                           cudaMemcpyDefault, ps);
+        maybe_flush_peer(sync, sync.peer_recv_ag + half_off, ps);
         cudaEventRecord(static_cast<cudaEvent_t>(sync.sl_push_ev[s]), ps);
     }
     if (!rendezvous(*bar, &TpDmaBarrier::Rank::summed, sync.rank, ep, sync.h_abort)) return p;

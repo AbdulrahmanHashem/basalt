@@ -41,8 +41,13 @@ constexpr int kStage = 4;   // pinned staging slots for a call's tokens and posi
 constexpr int kGridRows = 16384;
 constexpr int kAdaptedRows = 1024;   // the rows of a prompt chunk whose MLP goes at a time when an adapter changes it
 
+struct CellImage;
+
 /// The forward's scratch for `R` rows (a decode window's, or a prompt slice's).
 struct Work {
+    uint8_t* kv_stage = nullptr;   // one sparse layer's mapped rows during prompt processing
+    int64_t prompt_end = 0, kv_stage_end = 0;
+    int kv_stage_layer = -1;
     int R = 0;
     bool prompt = false;
     // Only a prompt chunk owns the prompt products. Wide verification always uses decode kernels.
@@ -115,14 +120,19 @@ struct BatchScratch {
         float *hin = nullptr, *cat = nullptr, *x = nullptr, *res = nullptr, *lp = nullptr, *lp_scr = nullptr;
     } dr;
     cudaEvent_t stage_ev[kStage] = {};
-    const uint8_t** row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
-    const uint8_t** row_kv_h = nullptr;   // pinned [kStage][...]: its staging
+    KvRows* row_kv = nullptr;     // device [sparse attention layers + the MTP block][kBatchCap]: each row's cache
+    KvRows* row_kv_h = nullptr;   // pinned [kStage][...]: its staging
     GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
     uint64_t* draw_ids = nullptr;         // device [2][kBatchCap]: each slot's draw seed, then its draw index (batch_draw_all)
     int32_t* picks = nullptr;             // device [kBatchCap]: the picks of that call
     int32_t* picks_h = nullptr;           // pinned [kBatchCap]
     kernels::SamplerParams rows_p[kBatchCap];   // the slots' settings batch_draw_together found for this window
+    float* r0_logits = nullptr;       // TP=2 striped rank-0 batch logits [rows, V/2]
+    float* r1_logits_host = nullptr;  // TP=2 non-P2P mapped host batch logits [rows, V/2]
+    float* r1_logits_dev0 = nullptr;
+    float* r1_logits_dev1 = nullptr;
+    int32_t* keep0_d = nullptr;       // TP=2 device int32(0): keep_mode = 0 for full batch logits
     uint64_t stage_n = 0;
     std::vector<void*> bufs;
     model::BatchShared shared;
@@ -362,6 +372,7 @@ private:
         uint8_t* cells = nullptr;
         std::vector<SdsaCache> caches;
         SdsaCache mtp_cache;
+        std::vector<uint8_t*> mapped_dev;
         float *gs = nullptr, *gs_win = nullptr, *gconv = nullptr;
         float *rec_in = nullptr, *rec_conv = nullptr, *rec_ab = nullptr;
         float *logits = nullptr, *tap = nullptr, *h_last = nullptr;
@@ -378,20 +389,23 @@ private:
     bool mtp_history_tp2(int rank, Work& w, int rows, const int32_t* staged_io, const float* h, std::string& err,
                          int mtp_slot = -1);
     bool forward_tp2(const int32_t* tokens, int rows, int64_t pos0, int head, int keep_mode, std::string& err,
-                     bool exact_logits = false, bool div = false);
+                     bool exact_logits = false, bool div = false, const float* embeds = nullptr);
     void body_tp2(int rank, Work& w, int rows, int head, int64_t keys, bool window, int only_block = -1,
                   bool use_vhead = false);
     void gdp_tp2(int rank, Work& w, const BlockWeights& b, int rows, bool window, bool xq);
+    const SdsaCache& seg_cache_tp2(int rank, const Seg& sg, int state) const;
     void sdsa_keys_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
-                       const int32_t* pos, bool keys_only, bool xq = false);
+                       const int32_t* pos, bool keys_only, bool xq = false, int state = -1);
     void sdsa_tp2(int rank, Work& w, const SdsaWeights& s, const SdsaCache& c, const float* x, int rows,
-                  const int32_t* pos, int64_t keys, float* out, bool xq = false);
+                  const int32_t* pos, int64_t keys, float* out, bool xq = false, int state = -1,
+                  const basalt::kernels::TpSync* barrier = nullptr);
     void shared_expert_tp2(int rank, Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq);
     void moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, cudaStream_t st);
     bool ensure_full_logits_tp2(std::string& err);
     model::Result draft_begin_tp2(int32_t anchor, int64_t pos, int n);
     model::Result draft_end_tp2(int32_t* ids, float* conf, int max_n, int& n);
     void draft_chain_tp2(int rank, int n, int64_t keys);
+    void draft_rows_tp2(int rank, int rows, int n, int64_t keys);
     // session_tp2_draft.cpp: draft-in-verify, the verify window's MTP rows in one batched step after its head
     void div_rows_tp2(int rank, Work& w, int rows, int64_t keys);
     bool div_fits(int rows) const;   // MTP on, and the rows' exchanges fit the window pair's inbox
@@ -450,8 +464,20 @@ private:
     core::PooledKv pk_;                       // the cells and the state, from the model's KV pool
     int64_t backed_ = 0;                      // the positions backed
     int64_t cells_valid_ = 0;                 // positions with completed cells in VRAM
+    // Index rows always stay on the card. Mapped pages hold the layers' packed K/V rows side by side.
+    std::vector<uint8_t*> mapped_, mapped_dev_;
+    size_t page_bytes_ = 0;
+    bool init_cells(bool mtp, std::string& err);
+    bool init_cells_rank(int rank, core::PooledKv& pk, int64_t& cs, uint8_t*& cells, std::vector<SdsaCache>& caches,
+                         SdsaCache& mtp_cache, bool mtp, std::vector<void*>& bufs, std::string& err);
+    bool grow_tail(int64_t positions, std::string& err);
+    void trim_tail(int64_t positions);
+    void clear_tail_tags(int rank, cudaStream_t st, bool async);
+    size_t pages_for(int64_t positions) const;
+    size_t layer_offset(int layer) const;
+    CellImage cell_image() const;
     int64_t cs_ = 0;                          // the cell stride
-    uint8_t* cells_ = nullptr;                // the cells' range: position p's at cells_ + p * cs_
+    uint8_t* cells_ = nullptr;                // base of interleaved cells, or the index range if split
     std::vector<SdsaCache> caches_;           // [sparse attention layer]
     SdsaCache mtp_cache_;
     // the DeltaProduct states: kept ([layer][heads][V][K]), a window's after its last row, its convolution histories

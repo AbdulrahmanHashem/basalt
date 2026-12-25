@@ -11,6 +11,7 @@
 // gather never lands in the plane the current exchange's products read.
 #pragma once
 
+#include "basalt/core/card_link.hpp"
 #include "models/mistral5/prompt_tp2_helpers.hpp"
 
 #include <cmath>
@@ -32,18 +33,24 @@ inline void sp_init_peer_ab(const Mistral5Model& m, TpRankPf& rk0, TpRankPf& rk1
     const size_t send_bytes = (size_t) sp_stream_rows(rows) * (size_t) lab * 4;
     m.tp_worker().run_pair(
         [&] {
-            for (const BlockWeights& b : m.blocks(1))
-                if (b.b.kind == Kind::Gdp)
-                    cudaMemcpyPeerAsync(rk0.sp_peer_ab + (size_t) b.state * (size_t) ab_elems, m.device(0),
-                                        b.gdp.ab.w, m.device(1), ab_bytes, m.stream(0));
-            cudaMemsetAsync(rk0.sp_ab_send, 0, send_bytes, m.stream(0));
-        },
-        [&] {
             for (const BlockWeights& b : m.blocks(0))
                 if (b.b.kind == Kind::Gdp)
                     cudaMemcpyPeerAsync(rk1.sp_peer_ab + (size_t) b.state * (size_t) ab_elems, m.device(1),
-                                        b.gdp.ab.w, m.device(0), ab_bytes, m.stream(1));
+                                        b.gdp.ab.w, m.device(0), ab_bytes, m.stream(0));
+            if (m.tp_dec(0).peer_dma_flush)
+                (void) core::peer_mrd_flush(rk1.sp_peer_ab, m.tp_dec(0).flush_sink, m.stream(0));
+            cudaMemsetAsync(rk0.sp_ab_send, 0, send_bytes, m.stream(0));
+            cudaStreamSynchronize(m.stream(0));
+        },
+        [&] {
+            for (const BlockWeights& b : m.blocks(1))
+                if (b.b.kind == Kind::Gdp)
+                    cudaMemcpyPeerAsync(rk0.sp_peer_ab + (size_t) b.state * (size_t) ab_elems, m.device(0),
+                                        b.gdp.ab.w, m.device(1), ab_bytes, m.stream(1));
+            if (m.tp_dec(1).peer_dma_flush)
+                (void) core::peer_mrd_flush(rk0.sp_peer_ab, m.tp_dec(1).flush_sink, m.stream(1));
             cudaMemsetAsync(rk1.sp_ab_send, 0, send_bytes, m.stream(1));
+            cudaStreamSynchronize(m.stream(1));
         });
 }
 
@@ -88,6 +95,8 @@ struct SpCtx {
     float* rgs;
     float* rgconv;
     const std::vector<SdsaCache>& caches;
+    const std::vector<uint8_t*>* mapped_dev = nullptr;
+    size_t kv_layer_step = 0;
     int cur = 0;   // the plane holding the current consumer's input
     bool hold_stage = false;     // multi-pass: a later chunk still runs this block's experts from the staging slot
     bool own_proj_done = false;  // the next GDP in-proj / SDSA qkv of own slices is already in w.proj
@@ -451,7 +460,7 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
                     run_lat_up);
     } else {
         const SdsaWeights& sw = b.sdsa;
-        const SdsaCache& sc = c.caches[(size_t) b.state];
+        SdsaCache sc = c.caches[(size_t) b.state];
         const int64_t qd = (int64_t) g.n_head * g.head_dim, ld = sw.qkv.rows;
         const int H = g.idx_heads;
         const bool qkv_in_routed = ld <= E;
@@ -475,6 +484,18 @@ inline void sp_run_block(SpCtx& c, const std::vector<BlockWeights>& blocks, int 
         float* q_panels = nullptr;
         prepare_tp_idx_panels(g, w, sc, c.pos_end, w.qf, nr, H, p.sp_idx_pack, (size_t) w.R * (size_t) kSpIdxPackBytes,
                               k_panels, q_panels, st);
+        const int64_t tail = c.pos_end - sc.resident;
+        if (sc.pages && tail > 0) {
+            tp_barrier(c.m.tp_dec(c.rank), st);
+            if (w.kv_stage && c.mapped_dev && tail <= (int64_t) nr * g.top_k) {
+                const int64_t first = w.kv_stage_layer == b.state ? w.kv_stage_end : 0;
+                stage_kv_rows(w.kv_stage, *c.mapped_dev, (size_t) b.state * c.kv_layer_step, kv_row_bytes(sc.fmt),
+                              first, tail, st);
+                w.kv_stage_layer = b.state;
+                w.kv_stage_end = tail;
+                sc.staged = w.kv_stage;
+            }
+        }
         const float scale = 1.0f / std::sqrt((float) g.head_dim);
         const int attn_pass = nr > w.pass ? sdsa_pass_rows(w.pass, st, g.n_head, sc.fmt, true) : w.pass;
         const int pass = (int) std::max<int64_t>(1, std::min<int64_t>(attn_pass, w.score_cap / std::max<int64_t>(c.kb, 1)));

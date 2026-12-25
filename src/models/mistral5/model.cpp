@@ -2,6 +2,7 @@
 // memory, the context sized from what they leave, then the routed experts to core::ExpertTier, which keeps on the card as
 // many as the rest of it holds and the others in RAM.
 #include "models/mistral5/model.hpp"
+#include "basalt/platform/process.hpp"
 
 #include "models/mistral5/experts.hpp"
 #include "models/mistral5/prompt.hpp"
@@ -71,14 +72,31 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     z.slots = std::max(1, req.sessions);
     z.batch_rows = z.slots > 1 ? std::max(kRows, model::batch_window_rows(z.slots, drafts + 1, kBatchCap)) : 0;
     z.verify_rows = verify_window_rows(req, drafts);
-    z.cells = cell_bytes(g, kv, mtp) * (uint64_t) context + (uint64_t) z.slots * (4ull << 20);
-    // Admission and the pool still count the whole context. A single card's automatic copies can use
-    // the unbacked tail past the default context. Session::ensure returns segments as the cells map.
-    if (context > kDefaultContext && z.slots == 1 && automatic_copies(req))
+    // The card budgets a prefix per slot, up to one shared context. Index keys stay on the card.
+    z.resident = req.kv_resident > 0 ? std::min(req.kv_resident, context) : context;
+    const uint64_t kv_bytes = g.sdsa_layers() * kv_row_bytes(kv) + (mtp ? kv_row_bytes(KvFmt::Bf16) : 0);
+    const int64_t offload = std::max<int64_t>(0, context - z.slots * z.resident);
+    const uint64_t cell = cell_bytes(g, kv, mtp);
+    z.cells = cell * (uint64_t) context - kv_bytes * (uint64_t) offload + (uint64_t) z.slots * (4ull << 20);
+    z.per_token = offload ? cell - kv_bytes : cell;
+    if (z.resident < context) {
+        // For one context distributed across slots, opening a tail costs prefix + 1 positions.
+        // If cheaper than filling a page, open as many tails as fit. Otherwise one long slot wins.
+        const int64_t first = z.resident + 1;
+        const int64_t tails = first < kKvPage ? std::min<int64_t>(z.slots, context / first) : 1;
+        const int64_t pages = tails + (context - tails * first) / kKvPage;
+        z.host_tail = (uint64_t) pages * kKvPage * kv_bytes;
+        z.stage = (uint64_t) (context - z.resident) * kv_row_bytes(kv);
+    }
+    // Admission and the pool still count the whole context. Only a fully resident single-card cache
+    // can lend the unbacked tail past the default context.
+    if (z.resident == context && context > kDefaultContext && z.slots == 1 && automatic_copies(req))
         z.lendable = cell_bytes(g, kv, mtp) * (uint64_t) (context - kDefaultContext);
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
+    const uint64_t tail_cache = z.resident < context ? (uint64_t) z.slots * kv_tail_cache_bytes(g.sdsa_layers(), kv, mtp) : 0;
     z.pool = z.cells + (uint64_t) z.slots * state;
-    z.need = z.cells + core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen) + batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
+    z.need = z.cells + core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen) + tail_cache +
+             batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
     uint64_t one_each = 0;
     for (const ExpertLayer& el : layers) {
         const uint64_t aligned = (el.blob_bytes + 255) / 256 * 256;
@@ -96,7 +114,7 @@ core::ExpertTier::Reserve tier_reserve(const Sizing& sizing) {
     core::ExpertTier::Reserve res;
     res.copies = sizing.need - sizing.lendable;
     // Prompt buffers for at least an 8K-row chunk and staging for a layer's two-ahead copies of off-card experts.
-    res.homes = sizing.need + sizing.prompt_room;
+    res.homes = sizing.need + sizing.prompt_room + sizing.stage;
     res.per_off = sizing.prompt_room ? 2 * sizing.slot : 0;
     // attach() still needs the full sum for plan_ext(). On reclaim the session is already
     // backed, so a copies-only tier needs just the module allowance above its free floor.
@@ -546,6 +564,13 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     slots_ = sz.slots;
     batch_rows_ = sz.batch_rows;
     verify_rows_ = sz.verify_rows;
+    if (req.kv_resident < 0) return fail("--kv-resident must be >= 0");
+    resident_ = sz.resident;
+    if (resident_ < want) {
+        const uint64_t kv_bytes = g.sdsa_layers() * kv_row_bytes(kv_) + (mtp_ ? kv_row_bytes(KvFmt::Bf16) : 0);
+        basalt::log::info("basalt mistral5", "KV streaming: first %lld positions on card, %.2f MiB per mapped page",
+                          (long long) resident_, (double) (kv_bytes * kKvPage) / 1048576.0);
+    }
     kv_pool_[0].pool.set_budget(sz.pool);
     const uint64_t need = sz.need, cells = sz.cells;
     reserve_mib_ = reserve.mib;
@@ -555,7 +580,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (need + (uint64_t) reserve.mib * kMiB > free_b)
         return {model::Status::Error, core::refuse_settings("--max-context " + std::to_string(want) + " needs " + std::to_string(need >> 20) +
                                                             " MiB, " + std::to_string(free_b >> 20) +
-                                                            " MiB available; lower --max-context or use --kv int8")};
+                                                            " MiB available; lower --max-context or set --kv-resident")};
     ctx_ = want;
     // the verify head's 2-bit copy (mx_vhead), before the tier takes the card
     if (vhead_bytes(g, pack_.experts, sz, req.expert_cache, free_b, (uint64_t) reserve.mib * kMiB) > 0) {
@@ -663,6 +688,8 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
     tier_ = std::make_unique<core::ExpertTier>(std::move(s));
     prompt_reserve_bytes_ = sizing.prompt_room;
     const core::ExpertTier::Reserve res = tier_reserve(sizing);
+    // Tail pages grow after load. Leave their RAM free when placing experts.
+    reads.planned_ram_bytes += sizing.host_tail;
     if (!tier_->open(res, tier_rows_, reads, err)) return false;
     stage_experts_ = g.n_expert;
     return true;
@@ -733,7 +760,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest& req, std::vector<s
                 off += tier_->locate(l, e).dev == nullptr;
             max_off = std::max(max_off, off);
         }
-        prompt_reserve_bytes_ += 2ull * (uint64_t) max_off * stage_slot_;
+        prompt_reserve_bytes_ = PromptPath::reserve_bytes(pack_.geo, ctx_) + tail_bytes() + 2ull * (uint64_t) max_off * stage_slot_;
         basalt::log::info("basalt mistral5", "prompt reserve: %.0f MiB free above the VRAM reserve (%d expert%s a layer staged)",
                           (double) prompt_reserve_bytes_ / 1048576.0, max_off, max_off == 1 ? "" : "s");
     }
@@ -767,5 +794,44 @@ uint64_t Mistral5Model::prompt_room() const {
     const uint64_t held = prompt_->held_bytes();
     return prompt_reserve_bytes_ > held ? prompt_reserve_bytes_ - held : 0;
 }
+
+void Mistral5Model::tp_abort_all() {
+    tp_gate_.abort();
+    for (auto* p : {tp_dec_, tp_lat_, tp_mtp_, tp_pf_}) if (p[0].valid()) basalt::kernels::tp_sync_abort(p[0]);
+}
+
+bool Mistral5Model::tp_timed_out_any() const {
+    for (const auto* p : {tp_dec_, tp_lat_, tp_mtp_, tp_pf_})
+        if (p[0].valid() && (basalt::kernels::tp_sync_timed_out(p[0]) || basalt::kernels::tp_sync_timed_out(p[1]))) return true;
+    return false;
+}
+
+bool Mistral5Model::tp_recover_all(int wait_ms, std::string& err) {
+    tp_abort_all();
+    bool ok = true;
+    auto rec = [&](const char* name, basalt::kernels::TpSync pair[2]) {
+        if (!pair[0].valid()) return;
+        std::string e;
+        if (!basalt::kernels::tp_sync_recover(pair, wait_ms, e)) {
+            ok = false;
+            if (!err.empty()) err += "; ";
+            err += std::string(name) + ": " + e;
+        }
+    };
+    rec("decode", tp_dec_);
+    rec("latent", tp_lat_);
+    rec("drafter", tp_mtp_);
+    rec("prompt", tp_pf_);
+    if (ok) tp_gate_.reset();
+    return ok;
+}
+
+void Mistral5Model::tp_recover_or_exit(int wait_ms) {
+    std::string e;
+    if (tp_recover_all(wait_ms, e)) return;
+    basalt::log::error("basalt tensor", "%s; exiting", e.c_str());
+    basalt::platform::hard_exit(1);
+}
+
 
 }  // namespace basalt::models::mistral5
