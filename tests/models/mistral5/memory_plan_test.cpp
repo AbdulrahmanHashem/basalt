@@ -50,7 +50,7 @@ uint64_t tp_cache_side_bytes(uint64_t, uint64_t, int, int, int) { std::abort(); 
 int verify_window_rows(const model::LoadRequest&, int) { std::abort(); }
 uint64_t tp_slot_bytes(const Geometry&, bool, int) { std::abort(); }
 uint64_t tp_batch_aux_bytes(const Geometry&, bool) { std::abort(); }
-uint64_t batch_bytes(const Geometry&, int, int, int64_t, bool, bool, bool) { std::abort(); }
+uint64_t batch_bytes(const Geometry&, int, int, int64_t, bool, bool, bool, bool) { std::abort(); }
 
 bool open_pack(const std::string&, Pack& p, std::string&) {
     p.geo.n_moe = layers;
