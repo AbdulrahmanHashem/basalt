@@ -266,5 +266,29 @@ int main() {
         CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p2_full, 65536, 4, true));
         CHECK(tp_prompt_reuse_ok(true, 16384, 16384, true, p1, 65536, 4, true));
     }
+
+    // Bandwidth-proportional prefill cold-expert split.
+    {
+        int k0 = 0, k1 = 0;
+        // Unmeasured or within 10%: exact 50/50 total experts across cards.
+        tp_cold_split(85, 101, 512, 0.0, 0.0, k0, k1);
+        CHECK(k0 == 171 && k1 == 155 && 85 + k0 == 256 && 101 + k1 == 256);
+        tp_cold_split(85, 101, 512, 0.50, 0.54, k0, k1);
+        CHECK(k0 == 171 && k1 == 155);
+        // 2:1 asymmetric H2D rate (card 0 twice as fast): shifts 2/3 of cold experts to card 0.
+        tp_cold_split(85, 101, 512, 0.50, 1.00, k0, k1);
+        CHECK(k0 == 217 && k1 == 109 && k0 + k1 == 326);
+        // Reversed 1:2 rate shifts 2/3 to card 1.
+        tp_cold_split(85, 101, 512, 1.00, 0.50, k0, k1);
+        CHECK(k0 == 109 && k1 == 217 && k0 + k1 == 326);
+        // Extreme 10:1 asymmetry clamps to 75% of cold experts and <= 3/4 of NE total per card.
+        tp_cold_split(100, 100, 512, 0.10, 1.00, k0, k1);
+        CHECK(k0 == 234 && k1 == 78 && 100 + k0 <= 384 && k0 + k1 == 312);
+        tp_cold_split(200, 50, 512, 0.10, 1.00, k0, k1);
+        CHECK(200 + k0 == 384 && k0 == 184 && k1 == 78 && k0 + k1 == 262);
+        // Zero cold experts.
+        tp_cold_split(256, 256, 512, 0.50, 1.00, k0, k1);
+        CHECK(k0 == 0 && k1 == 0);
+    }
     std::puts("tensor expert limits OK");
 }
