@@ -93,7 +93,7 @@ Sizing size_start(const Geometry& g, KvFmt kv, bool mtp, int drafts, int64_t con
     if (z.resident == context && context > kDefaultContext && z.slots == 1 && automatic_copies(req))
         z.lendable = cell_bytes(g, kv, mtp) * (uint64_t) (context - kDefaultContext);
     const uint64_t state = slot_bytes(g, mtp, z.verify_rows);
-    const uint64_t tail_cache = z.resident < context ? (uint64_t) z.slots * kv_tail_cache_bytes(g.sdsa_layers(), kv, mtp) : 0;
+    const uint64_t tail_cache = z.resident < context ? kv_tail_cache_bytes(g.sdsa_layers(), kv, mtp) : 0;
     z.pool = z.cells + (uint64_t) z.slots * state;
     z.need = z.cells + core::policy::slot_state_room(state, z.slots, req.diag_tier_frozen) + tail_cache +
              batch_bytes(g, z.batch_rows, z.verify_rows, context) + kModuleRoom;
