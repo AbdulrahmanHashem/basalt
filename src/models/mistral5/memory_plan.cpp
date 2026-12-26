@@ -126,7 +126,6 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     p.experts_total = (int64_t) layers * g.n_expert;
     for (const ExpertLayer& e : experts) p.experts_total_bytes += (uint64_t) g.n_expert * e.blob_bytes;
     p.host.available = ask.host_available;
-    const int slots = std::max(1, req.sessions);
     if (req.sessions > kTpMaxSlots) {
         p.why = "mistral5: --gpu-mode tensor runs at most " + std::to_string(kTpMaxSlots) + " slots (--max-running)";
     } else if (req.vision && !g.vision) {
@@ -196,12 +195,6 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
     if (!d.missing.empty()) {
         p.reason = "mistral5: " + d.missing + " is missing";
         return;
-    }
-    if (req.vision && g.vision) {
-        platform::HostMemory vis_hm;
-        const bool have_hm = platform::host_available_memory(vis_hm);
-        p.host.pinned += have_hm ? ImageEncoder::staged_bytes(g, vis_hm, platform::ram_reserve())
-                                 : ImageEncoder::staged_bytes_ring(g);
     }
     const Sizing sz = size_start(g, kv, mtp, drafts, want, req, experts, 0);
     const int slots = sz.slots;

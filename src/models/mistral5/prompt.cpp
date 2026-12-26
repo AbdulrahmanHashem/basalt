@@ -381,17 +381,11 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
     bool shrunk = false;
     const bool shared = boundary_ < 0 && most > 0;
     const int init_want = rows_;
-    int tail_rows = 0, chunks = 1;
-    uint64_t extra_per_row = 0, extra = 0;
+    int tail_rows = 0, chunks = 1; uint64_t extra_per_row = 0, extra = 0;
     rode_ = ride_ > 0;
-    const auto whole = [&] {
-        const int rem = rows % rows_;
-        return std::max(1, (rows + rows_ - 1) / rows_ - (tail_rows > 0 && rem > 0 && rem <= ride_ ? 1 : 0));
-    };
+    const auto whole = [&] { const int rem = rows % rows_; return std::max(1, (rows + rows_ - 1) / rows_ - (tail_rows > 0 && rem > 0 && rem <= ride_ ? 1 : 0)); };
     const auto reset_extra = [&] {
-        tail_rows = shared && !routed_ && ride_ > 0 ? (ride_ + kMinChunk - 1) / kMinChunk * kMinChunk : 0;
-        chunks = shared ? std::min(pass_limit(), (rows + rows_ - 1) / rows_) : 1;
-        extra_per_row = (chunks - 1) * pass_row_bytes(g);
+        tail_rows = shared && !routed_ && ride_ > 0 ? (ride_ + kMinChunk - 1) / kMinChunk * kMinChunk : 0; chunks = shared ? std::min(pass_limit(), (rows + rows_ - 1) / rows_) : 1; extra_per_row = (chunks - 1) * pass_row_bytes(g);
         extra = shared ? ((uint64_t) (std::min(pass_limit(), whole()) - 1) * rows_ + (uint64_t) tail_rows) * pass_row_bytes(g) : 0;
     };
     reset_extra();
@@ -439,17 +433,14 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             tail_rows = 0;              // a rider asks: its first pass is the first of the passes the chunks spread over evenly
             const int total = (rows + rows_ - 1) / rows_, passes = (total + pass_limit() - 1) / pass_limit();
             extra = most > 0 ? (uint64_t) (std::min(pass_limit(), (total + passes - 1) / passes) - 1) * rows_ * pass_row_bytes(g) : 0;
-            round = -1;
-            continue;
+            round = -1; continue;
         }
         if (!lent && routed_) {   // no room even for this: the read takes the way of a longer one
-            routed_ = false, round = -1;
-            continue;
+            routed_ = false, round = -1; continue;
         }
         if (!lent && extra > 0) {   // the extra chunks' streams are only worth the room the card can give for them: one chunk fewer
             extra -= std::min<uint64_t>(extra, rows_ * pass_row_bytes(g));
-            round = -1;
-            continue;
+            round = -1; continue;
         }
         if (!lent && rows_ > kMinChunk) {
             rows_ = fit_ = std::max(kMinChunk, rows_ / 2);
@@ -462,14 +453,10 @@ bool PromptPath::begin(cudaStream_t st, int rows, bool& windows, std::string& er
             continue;
         }
         if (!lent && banks_ == 2) {
-            banks_ = 1;
-            staged_layers = 0;
-            rows_ = fit_ = init_want;
-            own = work_bytes(rows_) + kMargin;
-            reset_extra();
+            banks_ = 1; staged_layers = 0;
+            rows_ = fit_ = init_want; own = work_bytes(rows_) + kMargin; reset_extra();
             basalt::log::info("basalt mistral5", "prompt path: single-buffered staging, retrying up to %d rows", rows_);
-            round = -1;
-            continue;
+            round = -1; continue;
         }
         if (!lent) {
             basalt::log::warn("basalt mistral5", "prompt path: %llu MiB short after %d lends (%d experts a layer off the card)",

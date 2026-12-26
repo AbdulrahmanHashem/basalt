@@ -262,8 +262,13 @@ int main() {
             image.host.pinned != text.host.pinned + ImageEncoder::staged_bytes_full(pack.geo) ||
             tight.host.pinned != text.host.pinned + ImageEncoder::staged_bytes_ring(pack.geo) || tight.why.empty() ||
             missing.why.find("no image encoder") == std::string::npos || !multi.why.empty() || multi.cards.size() != 2) {
-            std::fprintf(stderr, "tensor vision: %s / %s / %s / %s\n", text.why.c_str(), image.why.c_str(),
-                         missing.why.c_str(), multi.why.c_str());
+            std::fprintf(stderr, "tensor vision: %s / %s / %s / %s; cards=%zu/%zu/%zu/%zu pinned=%llu/%llu/%llu expected_full=%llu expected_ring=%llu\n",
+                         text.why.c_str(), image.why.c_str(), missing.why.c_str(), multi.why.c_str(),
+                         text.cards.size(), image.cards.size(), missing.cards.size(), multi.cards.size(),
+                         (unsigned long long) text.host.pinned, (unsigned long long) image.host.pinned,
+                         (unsigned long long) tight.host.pinned,
+                         (unsigned long long) (text.host.pinned + ImageEncoder::staged_bytes_full(pack.geo)),
+                         (unsigned long long) (text.host.pinned + ImageEncoder::staged_bytes_ring(pack.geo)));
             ++failures;
         }
     }

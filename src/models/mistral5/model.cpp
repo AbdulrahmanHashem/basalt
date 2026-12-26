@@ -781,38 +781,29 @@ bool Mistral5Model::open_tier(const model::LoadRequest& req, const Sizing& sizin
 }
 
 bool Mistral5Model::init_kv_pool_tp2(int64_t kv_floor, int64_t want, uint64_t base_kv, uint64_t slot_fixed,
-                                     uint64_t non_kv0, uint64_t non_kv1, uint64_t reserve_b, uint64_t& need0,
-                                     uint64_t& need1, std::string& err) {
+                                     uint64_t non_kv0, uint64_t non_kv1, uint64_t reserve_b, uint64_t& need0, uint64_t& need1, std::string& err) {
     if (kv_floor == 0) {
-        kv_pool_[0].pool.set_budget(base_kv);
-        kv_pool_[1].pool.set_budget(base_kv);
-        need0 = base_kv + non_kv0;
-        need1 = base_kv + non_kv1;
+        kv_pool_[0].pool.set_budget(base_kv); kv_pool_[1].pool.set_budget(base_kv);
+        need0 = base_kv + non_kv0; need1 = base_kv + non_kv1;
         return true;
     }
     const uint64_t gran = core::vmm::supported() ? core::vmm::granularity() : (2ull << 20);
-    const core::KvFloorShape s0 =
-        kv_floor_shape("CUDA" + std::to_string(device_), local_geo_, kv_, mtp_, slots_, want, resident_, slot_fixed,
-                       non_kv0 + reserve_b, gran);
-    const core::KvFloorShape s1 =
-        kv_floor_shape("CUDA" + std::to_string(dev1_), local_geo_, kv_, mtp_, slots_, want, resident_, slot_fixed,
-                       non_kv1 + reserve_b, gran);
+    const core::KvFloorShape s0 = kv_floor_shape("CUDA" + std::to_string(device_), local_geo_, kv_, mtp_, slots_, want, resident_, slot_fixed,
+                                                 non_kv0 + reserve_b, gran);
+    const core::KvFloorShape s1 = kv_floor_shape("CUDA" + std::to_string(dev1_), local_geo_, kv_, mtp_, slots_, want, resident_, slot_fixed,
+                                                 non_kv1 + reserve_b, gran);
     const uint64_t budget = std::max(base_kv, s0.plan.bytes(kv_floor));
-    kv_pool_[0].pool.set_budget(budget);
-    kv_pool_[1].pool.set_budget(budget);
+    kv_pool_[0].pool.set_budget(budget); kv_pool_[1].pool.set_budget(budget);
     bool ok0 = false, ok1 = false;
     std::string e0, e1;
-    tp_worker_->run_pair(
-        [&] { ok0 = core::hold_kv_floor(kv_pool_[0], kv_floor, s0, budget, e0, /*defer=*/true); },
-        [&] { ok1 = core::hold_kv_floor(kv_pool_[1], kv_floor, s1, budget, e1, /*defer=*/true); });
+    tp_worker_->run_pair([&] { ok0 = core::hold_kv_floor(kv_pool_[0], kv_floor, s0, budget, e0, /*defer=*/true); },
+                         [&] { ok1 = core::hold_kv_floor(kv_pool_[1], kv_floor, s1, budget, e1, /*defer=*/true); });
     if (!ok0 || !ok1) {
-        err = !ok0 ? e0 : e1;
-        return false;
+        err = !ok0 ? e0 : e1; return false;
     }
     if (!core::check_kv_floors({{&kv_pool_[0], 0}, {&kv_pool_[1], 0}}, err)) return false;
     const uint64_t h0 = kv_pool_[0].reservoir.owned_bytes(), h1 = kv_pool_[1].reservoir.owned_bytes();
-    need0 = (budget > h0 ? budget - h0 : 0) + non_kv0;
-    need1 = (budget > h1 ? budget - h1 : 0) + non_kv1;
+    need0 = (budget > h0 ? budget - h0 : 0) + non_kv0; need1 = (budget > h1 ? budget - h1 : 0) + non_kv1;
     return true;
 }
 
@@ -980,40 +971,30 @@ bool Mistral5Model::reclaim_idle_kv(Session* except, uint64_t need_pool, uint64_
 }
 
 void Mistral5Model::tp_abort_all() {
-    tp_gate_.abort();
-    for (auto* p : {tp_dec_, tp_lat_, tp_mtp_, tp_pf_}) if (p[0].valid()) basalt::kernels::tp_sync_abort(p[0]);
+    tp_gate_.abort(); for (auto* p : {tp_dec_, tp_lat_, tp_mtp_, tp_pf_}) if (p[0].valid()) basalt::kernels::tp_sync_abort(p[0]);
 }
 
 bool Mistral5Model::tp_timed_out_any() const {
-    for (const auto* p : {tp_dec_, tp_lat_, tp_mtp_, tp_pf_})
-        if (p[0].valid() && (basalt::kernels::tp_sync_timed_out(p[0]) || basalt::kernels::tp_sync_timed_out(p[1]))) return true;
+    for (const auto* p : {tp_dec_, tp_lat_, tp_mtp_, tp_pf_}) if (p[0].valid() && (basalt::kernels::tp_sync_timed_out(p[0]) || basalt::kernels::tp_sync_timed_out(p[1]))) return true;
     return false;
 }
 
 bool Mistral5Model::tp_recover_all(int wait_ms, std::string& err) {
-    tp_abort_all();
-    bool ok = true;
+    tp_abort_all(); bool ok = true;
     auto rec = [&](const char* name, basalt::kernels::TpSync pair[2]) {
-        if (!pair[0].valid()) return;
-        std::string e;
+        std::string e; if (!pair[0].valid()) return;
         if (!basalt::kernels::tp_sync_recover(pair, wait_ms, e)) {
-            ok = false;
-            if (!err.empty()) err += "; ";
+            ok = false; if (!err.empty()) err += "; ";
             err += std::string(name) + ": " + e;
         }
     };
-    rec("decode", tp_dec_);
-    rec("latent", tp_lat_);
-    rec("drafter", tp_mtp_);
-    rec("prompt", tp_pf_);
-    if (ok) tp_gate_.reset();
-    return ok;
+    rec("decode", tp_dec_); rec("latent", tp_lat_);
+    rec("drafter", tp_mtp_); rec("prompt", tp_pf_);
+    if (ok) { tp_gate_.reset(); } return ok;
 }
 
 void Mistral5Model::tp_recover_or_exit(int wait_ms) {
-    std::string e;
-    if (tp_recover_all(wait_ms, e)) return;
-    basalt::log::error("basalt tensor", "%s; exiting", e.c_str());
-    basalt::platform::hard_exit(1);
+    std::string e; if (tp_recover_all(wait_ms, e)) return;
+    basalt::log::error("basalt tensor", "%s; exiting", e.c_str()); basalt::platform::hard_exit(1);
 }
 }  // namespace basalt::models::mistral5
