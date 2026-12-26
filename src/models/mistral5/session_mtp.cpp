@@ -162,7 +162,24 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
 model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                                    int count) {
     if (m_.tp2()) {
-        if (count < 1 || (count == 1 && (m_.slots() <= 1 || m_.batch_rows() <= 0)) || !m_.mtp(0) ||
+        // Mixed per-slot requests use the individual path; a shared chain would execute the maximum count for every row.
+        bool uniform = true;
+        int first_n = -1;
+        bool first_dv = false;
+        for (int i = 0; i < count; ++i) {
+            Session* s = static_cast<Session*>(peers[i]);
+            const int k = std::min({n[i], m_.drafts(), kMaxDrafts});
+            const bool dv = s->div_ready_ && s->head_rows_ > 0 && pos[i] == s->div_pos_ &&
+                            anchors[i] == s->div_anchor_ && s->mtp_next_ == pos[i] - 1;
+            if (i == 0) {
+                first_n = k;
+                first_dv = dv;
+            } else if (k != first_n || dv != first_dv) {
+                uniform = false;
+                break;
+            }
+        }
+        if (count < 1 || !uniform || (count == 1 && (m_.slots() <= 1 || m_.batch_rows() <= 0)) || !m_.mtp(0) ||
             m_.batch_rows() < count || count > kTpMaxSlots || !m_.draft_map(0) || !m_.draft_map(1)) {
             for (int i = 0; i < count; ++i) {
                 Session* s = static_cast<Session*>(peers[i]);

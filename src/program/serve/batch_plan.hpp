@@ -18,10 +18,12 @@
 namespace basalt::program::serve {
 
 /// The drafts to ask for the next window: up to one more than the window just verified used (at least 2), so a chained
-/// drafter's long window grows a row at a time where its drafts pay.  A block drafter makes its whole block in one pass and
-/// offers every draft of it; the drafts read back are as many as the session made.
-inline int drafts_ahead(int T, int most) {
+/// drafter's long window grows a row at a time where its drafts pay. Cost-planned windows instead grow by one row from
+/// their planned width. A block drafter makes its whole block in one pass and offers every draft of it; the drafts read
+/// back are as many as the session made.
+inline int drafts_ahead(int T, int most, bool cost_planned = false) {
     if (most <= 1) return 0;
+    if (cost_planned) return std::clamp(T, 1, most - 1);
     return std::clamp(std::max(T, 2), 1, most - 1);
 }
 
@@ -175,6 +177,27 @@ inline std::vector<std::vector<size_t>> batch_groups(const std::vector<int>& row
                 n += rows[i];
             }
         out.push_back(std::move(group));
+    }
+    return out;
+}
+
+/// Split groups at residency transitions without changing their order or exceeding the original group caps.
+inline std::vector<std::vector<size_t>> split_groups_by_paged(const std::vector<std::vector<size_t>>& groups,
+                                                               const std::vector<bool>& paged) {
+    std::vector<std::vector<size_t>> out;
+    for (const auto& group : groups) {
+        std::vector<size_t> current;
+        bool current_paged = false;
+        for (const size_t i : group) {
+            const bool next_paged = paged[i];
+            if (!current.empty() && next_paged != current_paged) {
+                out.push_back(std::move(current));
+                current.clear();
+            }
+            current_paged = next_paged;
+            current.push_back(i);
+        }
+        if (!current.empty()) out.push_back(std::move(current));
     }
     return out;
 }

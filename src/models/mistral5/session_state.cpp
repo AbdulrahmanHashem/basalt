@@ -35,6 +35,14 @@ size_t Session::pages_for(int64_t positions) const {
     return tail > 0 ? (size_t) ((tail + kKvPage - 1) / kKvPage) : 0;
 }
 
+bool Session::kv_tail_paged(int64_t last) const {
+    if (!m_.tp2()) return false;
+    const int64_t keys = keys_of(last);
+    const auto paged = [keys](const SdsaCache& c) { return c.pages && keys > c.resident; };
+    return (!caches_.empty() && paged(caches_.front())) ||
+           (!r1_.caches.empty() && paged(r1_.caches.front())) || paged(mtp_cache_) || paged(r1_.mtp_cache);
+}
+
 // One allocation per page across all layers. The optional BF16 draft layer comes last.
 size_t Session::layer_offset(int layer) const {
     return (size_t) layer * kKvPage * kv_row_bytes(m_.kv_fmt());

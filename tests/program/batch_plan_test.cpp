@@ -356,6 +356,10 @@ int run_batch_plan_test() {
           "drafts_ahead returns 0 when max_window <= 1 without clamp UB");
     check(drafts_ahead(1, 2) == 1 && drafts_ahead(1, 8) == 2 && drafts_ahead(5, 8) == 5 && drafts_ahead(10, 8) == 7,
           "drafts_ahead clamps to [max(T, 2), most - 1]");
+    check(drafts_ahead(1, 3, true) == 1 && drafts_ahead(1, 3, false) == 2,
+          "cost-planned one-row windows request one draft while ordinary chains start with two");
+    check(drafts_ahead(2, 4, true) == 2 && drafts_ahead(3, 4, true) == 3 && drafts_ahead(4, 4, true) == 3,
+          "cost-planned windows grow by one row up to the draft cap");
 
     check(batch_shares({{0.9, 0.8, 0.7}}, 8) == Rows{8}, "one slot: its drafts' rows, then the rest of the cap");
     check(batch_shares({{0.9, 0.8, 0.7}, {0.3, 0.1}}, 8) == Rows{5, 3},
@@ -443,6 +447,14 @@ int run_batch_plan_test() {
     check(batch_groups({10, 8, 6}, 16) == Groups{{0, 2}, {1}}, "first fit: a later window fills the first group");
     check(batch_groups({1, 16, 1}, 16) == Groups{{0, 2}, {1}}, "first fit skips a window that does not fit");
     check(batch_groups({}, 16).empty(), "no windows, no groups");
+    {
+        const Groups split = basalt::program::serve::split_groups_by_paged(
+            Groups{{0, 1, 2, 3}, {4, 5}}, {false, false, true, true, false, true});
+        check(split == Groups{{0, 1}, {2, 3}, {4}, {5}},
+              "residency splits preserve order and isolate paged segments");
+        check(basalt::program::serve::split_groups_by_paged(Groups{{0, 1}}, {false, false}) == Groups{{0, 1}},
+              "fully resident groups stay fused");
+    }
     {
         // More than kWindowSegsMax windows with room in `cap` must split so no group exceeds kWindowSegsMax segments.
         const size_t kMax = (size_t) basalt::kernels::kWindowSegsMax;

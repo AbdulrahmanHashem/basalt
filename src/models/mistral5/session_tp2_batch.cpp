@@ -341,13 +341,16 @@ bool Session::batch_stage_tp2(const model::BatchView& v, std::string& err) {
     int max_topk = 0;
     bool any_paged = false;
     int64_t most_keys = 1;
+    const auto paged_cache = [](const SdsaCache& c, int64_t keys) { return c.pages && keys > c.resident; };
     for (int i = 0; i < v.n; ++i) {
         Session* s = static_cast<Session*>(v.ss[i]);
         const model::BatchWindow::Seg& sg = v.w.segs[(size_t) i];
         const int64_t keys = s->keys_of(sg.pos0 + sg.rows - 1);
         most_keys = std::max(most_keys, keys);
+        const bool paged = paged_cache(s->caches_[0], keys) || paged_cache(s->r1_.caches[0], keys) ||
+                           paged_cache(s->mtp_cache_, keys) || paged_cache(s->r1_.mtp_cache, keys);
+        if (paged) any_paged = true;
         Seg seg{s, sg.row0, sg.rows, sg.pos0, keys, v.head[i], 0};
-        if (s->caches_[0].pages && keys > s->caches_[0].resident) any_paged = true;
         all_head = all_head && seg.head == seg.rows;
         no_head = no_head && seg.head == 0;
         if (seg.head == 0 && seg.rows != kRows) mix_full_fold = false;
