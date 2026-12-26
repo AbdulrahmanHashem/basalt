@@ -312,4 +312,11 @@ inline bool tp_promo_cand_before(uint16_t looks_a, uint64_t stamp_a, int layer_a
     return layer_a != layer_b ? layer_a < layer_b : exp_a < exp_b;
 }
 
+
+// Whether idle pinned LentStore slabs stay warm after reclaim(): only while RAM is healthy and remaining usable
+// pinned headroom covers both 4 GiB and the idle slabs themselves (preventing idle slabs from hoarding tight RAM).
+inline bool tp_lent_keep_idle_pinned(bool guard_ok, uint64_t usable_pin, uint64_t idle_pinned_bytes) {
+    return guard_ok && usable_pin >= std::max<uint64_t>(4ull << 30, idle_pinned_bytes);
+}
+
 }  // namespace basalt::models::mistral5
