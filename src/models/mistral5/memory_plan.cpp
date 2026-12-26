@@ -314,7 +314,6 @@ void plan_tensor(const model::MemoryAsk& ask, const Pack& pk, model::MemoryPlan&
             sp = tp_split_slots(plan_avail, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
             sp_full = tp_split_slots(plan_full, g.n_moe, g.n_expert, g.n_used, store_mtp, req.diag_tier_vram, w);
         }
-        }
     }
     if (p.why.empty() && !full_fits) {
         sp_full = req.expert_cache > 0
