@@ -152,7 +152,7 @@ void Session::draft_rows_tp2(int rank, int rows, int n, int64_t keys) {
         }
         cudaEventRecord(join_ev, side);
 
-        sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, rows, pos, keys, w.upd, false, kMtpState);
+        sdsa_tp2(rank, w, mt.sdsa, mc, w.xa, rows, pos, keys, w.upd, false, kMtpState, &sync);
         cudaStreamWaitEvent(st, join_ev, 0);
 
         tp_mtp_sdsa_moe_ar(b.dr.x, w.upd, b.dr.res, w.ex_rows, w.rw, w.ids, tp_ex->own_mask(rank, mt.moe.layer), k, E,

@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 import shutil
 import signal
 import socket
@@ -18,6 +19,7 @@ import subprocess
 import sys
 import tarfile
 import time
+import urllib.error
 import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -37,10 +39,20 @@ def arguments() -> argparse.Namespace:
 
 def running_servers() -> list[str]:
     result = subprocess.run(["ps", "-eo", "args"], text=True, capture_output=True, check=True)
-    return [
-        line for line in result.stdout.splitlines()
-        if ("basalt" in line and "--serve" in line) or "serve.server" in line
-    ]
+    servers = []
+    for line in result.stdout.splitlines():
+        try:
+            argv = shlex.split(line)
+        except ValueError:
+            argv = line.split()
+        if not argv:
+            continue
+        executable = Path(argv[0]).name
+        basalt_server = executable == "basalt" and len(argv) > 1 and argv[1] in {"serve", "--serve"}
+        python_server = "-m" in argv and "serve.server" in argv
+        if basalt_server or python_server:
+            servers.append(line)
+    return servers
 
 
 def free_port() -> int:
@@ -56,8 +68,11 @@ def post_json(url: str, payload: dict, timeout: int) -> tuple[int, str]:
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.status, response.read().decode()
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return response.status, response.read().decode()
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode("utf-8", errors="replace")
 
 
 def wait_ready(process: subprocess.Popen, port: int, timeout: int) -> None:
@@ -82,15 +97,14 @@ def stop_server(process: subprocess.Popen | None, log) -> None:
             os.killpg(process.pid, signal.SIGTERM)
         except ProcessLookupError:
             pass
-        if process.poll() is None:
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
             try:
-                process.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(process.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                process.wait(timeout=10)
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait(timeout=10)
     if log is not None:
         log.close()
 
@@ -157,9 +171,16 @@ def main() -> int:
         return 2
 
     output = args.output.expanduser().resolve()
+    if output.exists() and not output.is_dir():
+        raise SystemExit(f"output is not a directory: {output}")
     if output.exists() and any(output.iterdir()):
-        output = output.with_name(output.name + "-" + dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
-    output.mkdir(parents=True, exist_ok=False)
+        base = output.with_name(output.name + "-" + dt.datetime.now().strftime("%Y%m%d-%H%M%S"))
+        output = base
+        suffix = 1
+        while output.exists():
+            output = base.with_name(f"{base.name}-{suffix}")
+            suffix += 1
+    output.mkdir(parents=True, exist_ok=True)
     port = args.port or free_port()
     prompts = [
         "Explain speculative decoding in one sentence.",

@@ -602,6 +602,7 @@ private:
     uint64_t stage_n_ = 0;
     std::vector<int32_t> hist_;
     bool stale_ = false;
+    bool batch_take_failed_ = false;
     const std::function<bool()>* stop_ = nullptr;   // the read in hand's stop test (prefill_chunk only)
     core::HeadDraws draws_;
     int32_t* d_hist_ = nullptr;

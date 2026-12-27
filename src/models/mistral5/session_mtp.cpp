@@ -162,19 +162,14 @@ void Session::draft_rows(int rows, int n, int64_t keys) {
 model::Result Session::draft_batch(model::ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n,
                                    int count) {
     if (m_.tp2()) {
-        // Mixed per-slot requests use the individual path; a shared chain would execute the maximum count for every row.
+        // Mixed per-slot draft counts use the individual path; a shared chain runs the maximum count for every row.
         bool uniform = true;
         int first_n = -1;
-        bool first_dv = false;
         for (int i = 0; i < count; ++i) {
-            Session* s = static_cast<Session*>(peers[i]);
             const int k = std::min({n[i], m_.drafts(), kMaxDrafts});
-            const bool dv = s->div_ready_ && s->head_rows_ > 0 && pos[i] == s->div_pos_ &&
-                            anchors[i] == s->div_anchor_ && s->mtp_next_ == pos[i] - 1;
             if (i == 0) {
                 first_n = k;
-                first_dv = dv;
-            } else if (k != first_n || dv != first_dv) {
+            } else if (k != first_n) {
                 uniform = false;
                 break;
             }
@@ -218,8 +213,9 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
         }
         std::vector<Session*> on;
         std::vector<int> at;
+        std::vector<int> ks;
         int most = 0;
-        bool all_dv = true;
+        bool all_dv = true, any_dv = false;
         for (int i = 0; i < count; ++i) {
             Session* s = static_cast<Session*>(peers[i]);
             int k = n[i];
@@ -227,13 +223,37 @@ model::Result Session::draft_batch(model::ModelSession* const* peers, const int3
             if (k == 0) { s->div_ready_ = false; continue; }
             const bool dv = s->div_ready_ && s->head_rows_ > 0 && pos[i] == s->div_pos_ &&
                             anchors[i] == s->div_anchor_ && s->mtp_next_ == pos[i] - 1;
-            s->div_ready_ = false;
             all_dv = all_dv && dv;
+            any_dv = any_dv || dv;
+            on.push_back(s), at.push_back(i), ks.push_back(k);
+            most = std::max(most, k);
+        }
+        // Check draft-in-verify eligibility after settling, so mixed batches keep precomputed step-0 drafts.
+        if (any_dv && !all_dv) {
+            for (size_t r = 0; r < on.size(); ++r) {
+                const int i = at[r];
+                Session* s = on[r];
+                if (model::Result res = s->draft_begin_tp2(anchors[i], pos[i], n[i]); !res.ok()) return res;
+                if (s->ds_.pending > 0 && r + 1 < on.size()) {
+                    bool s0 = false, s1 = false;
+                    m_.tp_worker().run_pair([&] { s0 = core::window_sync::host_sync(s->stream_) == cudaSuccess; },
+                                            [&] { s1 = core::window_sync::host_sync(s->r1_.stream) == cudaSuccess; });
+                    if (!s0 || !s1 || m_.tp_timed_out_any()) {
+                        s->ds_.pending = 0;
+                        m_.tp_recover_or_exit(2000);
+                        return {model::Status::Error, "mistral5: tensor-mode drafter failed"};
+                    }
+                }
+            }
+            return {};
+        }
+        for (size_t r = 0; r < on.size(); ++r) {
+            const int i = at[r];
+            Session* s = on[r];
+            s->div_ready_ = false;
             s->mtp_exact_ = pos[i], s->mtp_anchor_ = anchors[i];
             m_.draft_ctx(nullptr, 0, anchors[i], stream_);
-            s->ds_.pending = k;
-            on.push_back(s), at.push_back(i);
-            most = std::max(most, k);
+            s->ds_.pending = ks[r];
         }
         for (size_t r = 0; r < on.size();) {
             const int i = at[r];

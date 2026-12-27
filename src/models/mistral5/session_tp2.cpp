@@ -126,6 +126,8 @@ bool Session::init_tp2(std::string& err) {
         if (mtp) {
             const Drafts& d = m_.batch(rank).draft;
             ds.w = d.w; ds.cat = d.cat; ds.x = d.x; ds.res = d.res; ds.logits = d.logits; ds.lp_scr = d.lp_scr; ds.screen = d.screen;
+            // The batched screen also accommodates the single-row partial used by the fallback.
+            if (m_.batch(rank).dr.screen) ds.screen = m_.batch(rank).dr.screen;
             lay_tp_draft_own(ds, g_, b);
         }
         gs = o.gs; gs_win = o.gs_win; gconv = o.gconv; rec_in = o.rec_in; rec_conv = o.rec_conv; rec_ab = o.rec_ab;
@@ -332,6 +334,11 @@ bool Session::ensure_tp2(int64_t positions, bool& refused, std::string& err) {
 void Session::kv_trim_tp2(int64_t positions) {
     positions = std::max<int64_t>(positions, 0);
     cells_valid_ = std::min(cells_valid_, positions);
+    if (positions == 0 && tp_prompt_ && tp_prompt_->began()) {
+        std::string perr;
+        if (!tp_prompt_->end(perr))
+            basalt::log::warn("basalt mistral5", "tensor-mode prompt close on trim failed: %s", perr.c_str());
+    }
     if (positions >= backed_) return;
     m_.tp_worker().run_pair(
         [&] { cudaStreamSynchronize(stream_); pk_.trim(positions, m_.kv_pool(0)); clear_tail_tags(0, stream_, true); },

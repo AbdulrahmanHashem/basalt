@@ -457,7 +457,10 @@ bool Session::batch_stage_tp2(const model::BatchView& v, std::string& err) {
     std::copy(v.w.tokens.begin(), v.w.tokens.end(), io);
     std::copy(v.w.positions.begin(), v.w.positions.end(), io + w_.R);
     keep_h_[batch_slot_] = keep_mode;
-    for (const Seg& sg : segs_) sg.s->stale_ = true;
+    for (const Seg& sg : segs_) {
+        sg.s->stale_ = true;
+        sg.s->batch_take_failed_ = false;
+    }
     return true;
 }
 
@@ -680,8 +683,10 @@ void Session::batch_take_tp2(const model::BatchView& v, int i) {
     head_rows_ = v.head[i];
     if (head_rows_ > 0 && r.logits &&
         cudaMemcpyAsync(r.logits, logits_ + (size_t) (head_rows_ - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4,
-                        cudaMemcpyDeviceToHost, v.stream) != cudaSuccess)
+                        cudaMemcpyDeviceToHost, v.stream) != cudaSuccess) {
         stale_ = true;
+        batch_take_failed_ = true;
+    }
 }
 
 const int32_t* Session::batch_draw_tp2(const model::BatchView& v, int i, std::string& err) {
@@ -715,7 +720,7 @@ bool Session::batch_end_tp2(std::optional<cudaError_t> synced) {
     if (ok && m_.tp_experts()->failed(err)) ok = false;
     for (size_t i = 0; i < segs_.size(); ++i) {
         const Seg& sg = segs_[i];
-        if (ok) {
+        if (ok && !sg.s->batch_take_failed_) {
             sg.s->stale_ = false;
             sg.s->cells_valid_ = sg.pos + sg.rows;
             if (batch_div_) {
