@@ -248,7 +248,7 @@ inline cudaError_t alloc_rank_pf(const Mistral5Model& m, TpRankPf& p, int rows, 
         uint8_t* ptr = arena + cur;
         cur += align256(b);
         return ptr;
-    }, sp);
+    }, sp, include_kv_stage);
     p.plan_rows = 0, p.stage_n = stage_n;
     if (stage_n > 0) {
         const size_t bytes = 2 * (size_t) stage_n * m.stage_slot() + 4096;

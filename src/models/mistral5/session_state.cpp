@@ -87,11 +87,12 @@ bool Session::grow_tail(int64_t positions, std::string& err) {
 }
 
 void Session::trim_tail(int64_t positions) {
-    while (mapped_.size() > pages_for(positions)) {
+    const size_t target = pages_for(positions);
+    while (mapped_.size() > target) {
         cudaFreeHost(mapped_.back());
         mapped_.pop_back();
-        mapped_dev_.pop_back();
-        if (!r1_.mapped_dev.empty()) r1_.mapped_dev.pop_back();
+        if (mapped_dev_.size() > target) mapped_dev_.pop_back();
+        if (r1_.mapped_dev.size() > target) r1_.mapped_dev.pop_back();
     }
 }
 
@@ -335,6 +336,8 @@ uint64_t Session::release_idle_kv_locked() {
     if (!idle_kept_) return 0;
     const uint64_t had = pk_.backing();
     pk_.trim(0, m_.kv_pool());
+    trim_tail(0);
+    clear_tail_tags(0, stream_, true);
     idle_kept_ = false;
     backed_ = 0;
     const uint64_t freed = had > pk_.backing() ? had - pk_.backing() : 0;
@@ -362,6 +365,8 @@ void Session::kv_trim(int64_t positions) {
             // Keep fixed state and the first cell granule mapped for immediate slot reuse;
             // excess cell granules return now, and reclaim_idle_kv() releases the rest on pressure.
             pk_.trim(1, m_.kv_pool());
+            trim_tail(0);
+            clear_tail_tags(0, stream_, true);
             backed_ = 0;
             idle_kept_ = pk_.backed() > 0;
             stale_ = false;
@@ -604,7 +609,9 @@ std::vector<size_t> Session::park_prefault_sizes(int64_t positions) const {
             if (idx_cells_)
                 core::ConversationBuffer::append_prefault_sizes(sizes, (size_t) positions * (size_t) idx_cs_);
         } else {
-            core::ConversationBuffer::append_prefault_sizes(sizes, cells_bytes(positions));
+            const auto image = cell_image();
+            for (size_t i = 0; i < image.count(); ++i)
+                core::ConversationBuffer::append_prefault_sizes(sizes, (size_t) positions * (size_t) image.row_bytes(i));
         }
     }
     return sizes;
@@ -637,7 +644,7 @@ model::Result Session::save_park_cells(std::vector<core::ConversationKv>& kv, in
         return {};
     }
     const auto image = cell_image();
-    image.allocate(kv, positions);
+    image.allocate(kv, positions, pool);
     if (!image.transfer(kv, positions))
         return {model::Status::Error, "mistral5: reading the cells back failed"};
     return {};
@@ -686,20 +693,20 @@ model::Result Session::restore_cells(const std::vector<core::ConversationKv>& kv
         if (!image.transfer(kv, positions, r1_.cells, &r1_.caches, &r1_.mtp_cache,
                             [&](auto&& fn) { m_.tp_worker().run(std::forward<decltype(fn)>(fn)); }))
             return {model::Status::Error, "mistral5: writing the cells back failed"};
-        clear_tail_tags(0, nullptr, false);
-        m_.tp_worker().run([&] { clear_tail_tags(1, nullptr, false); });
+        clear_tail_tags(0, stream_, true);
+        m_.tp_worker().run([&] { clear_tail_tags(1, r1_.stream, true); });
         cells_valid_ = positions;
         return {};
     }
     if (!image.transfer(kv, positions))
         return {model::Status::Error, "mistral5: writing the cells back failed"};
-    clear_tail_tags(0, nullptr, false);
+    clear_tail_tags(0, stream_, true);
     cells_valid_ = positions;
     return {};
 }
 
 bool Session::can_copy_cells_from(const model::ModelSession& from, int64_t positions) const {
-    if (m_.tp2() || !kv_layers_.empty() || !mapped_.empty()) return false;
+    if (m_.tp2() || !kv_layers_.empty() || !mapped_.empty() || m_.resident() != m_.context()) return false;
     const auto* src = dynamic_cast<const Session*>(&from);
     if (!src || src == this || &src->m_ != &m_ || !src->kv_layers_.empty() || !src->mapped_.empty() ||
         positions < 0 || positions > m_.context() ||

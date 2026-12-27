@@ -806,8 +806,8 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     ecfg.diag_tier_frozen = req.diag_tier_frozen;
     // Automatic copies use the unbacked KV tail when fully resident; Session::ensure_tp2 lends it back.
     uint64_t lendable = 0;
-    if (req.kv_floor == 0 && resident_ == want && want > kDefaultContext && req.expert_cache <= 0 && !req.resident_budget &&
-        !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
+    if (slots_ == 1 && req.kv_floor == 0 && resident_ == want && want > kDefaultContext && req.expert_cache <= 0 &&
+        !req.resident_budget && !req.diag_tier_frozen && req.diag_tier_vram < 0 && req.diag_tier_ram < 0)
         lendable = cell_bytes(local_geo_, kv_, mtp_) * (uint64_t) (want - kDefaultContext);
     ecfg.need_r0 = need0 - lendable;
     ecfg.need_r1 = need1 - lendable;

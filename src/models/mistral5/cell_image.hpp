@@ -32,7 +32,8 @@ struct CellImage {
         return part == 0 ? caches.front().idx_cs : (int64_t) kv_row_bytes(layer(part - 1).fmt);
     }
 
-    void allocate(std::vector<core::ConversationKv>& kv, int64_t positions) const {
+    void allocate(std::vector<core::ConversationKv>& kv, int64_t positions,
+                  core::ConversationSegmentPool* pool = nullptr) const {
         kv.clear();
         kv.resize(count());
         for (size_t i = 0; i < kv.size(); ++i) {
@@ -41,7 +42,7 @@ struct CellImage {
             k.page_size = 1;
             k.cells = positions;
             k.head_dim = row_bytes(i);
-            k.k.resize_for_overwrite((size_t) positions * (size_t) k.head_dim);
+            k.k.resize_for_overwrite((size_t) positions * (size_t) k.head_dim, pool);
         }
     }
 
