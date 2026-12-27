@@ -169,6 +169,7 @@ __device__ __forceinline__ bool exchange_wait(uint64_t ep, uint32_t arrived, uin
         (void) ld_acquire_sys_u64(my_sig);
         return true;
     }
+    return true;
 }
 
 template <bool kMulti, bool kP2P>
@@ -204,11 +205,13 @@ struct SyncArgs {
     uint64_t* local_ready;
     const uint32_t* abort_flag;
     uint32_t* timeout_flag;
+    uint64_t* my_words;
+    uint64_t* peer_words;
 };
 
 SyncArgs sync_args(const TpSync& s) {
     return SyncArgs{s.my_recv_f32, s.peer_recv_f32, s.max_f32_elems, s.rank, s.my_epoch, s.my_sig, s.peer_sig,
-                    s.arrive_cnt, s.local_ready, s.d_abort, s.d_timeout};
+                    s.arrive_cnt, s.local_ready, s.d_abort, s.d_timeout, s.my_words, s.peer_words};
 }
 
 // ---- gather_rows_tp2 ------------------------------------------------------------------------------------------------
@@ -790,21 +793,19 @@ void tp_draft_screen_reduce(const void* local_partial, int32_t* out_id, float* o
 }
 
 namespace {
-// The decode stream step's launch: a block a row; BF16 wire over P2P, FP32 wire over host memory.
+// The decode stream step's launch: a block a row; BF16 words over P2P, FP32 wire over host memory.
 void launch_ar_step(const TpStepArgs& a, const SyncArgs& sa, int rows, bool p2p, cudaStream_t cs) {
-    const bool multi = rows > 1, u2 = a.update2 != nullptr;
     const dim3 g((unsigned) rows), b((unsigned) (a.width >> 2));
-    auto go = [&](auto wc) {
-        constexpr int w = decltype(wc)::value;
-        if (!multi && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, false>, g, b, 0, cs, a, sa);
-        else if (!multi) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true, true>, g, b, 0, cs, a, sa);
-        else if (p2p && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true, false>, g, b, 0, cs, a, sa);
-        else if (p2p) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true, true>, g, b, 0, cs, a, sa);
-        else if (!u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, false>, g, b, 0, cs, a, sa);
-        else bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false, true>, g, b, 0, cs, a, sa);
+    auto go = [&](auto words) {
+        constexpr bool w = decltype(words)::value;
+        const bool multi = rows > 1, u2 = a.update2 != nullptr;
+        if (!multi && !u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, false>, g, b, 0, cs, a, sa);
+        else if (!multi) bk::launch_pdl(tp_ar_stream_step_kernel<w, false, true>, g, b, 0, cs, a, sa);
+        else if (!u2) bk::launch_pdl(tp_ar_stream_step_kernel<w, true, false>, g, b, 0, cs, a, sa);
+        else bk::launch_pdl(tp_ar_stream_step_kernel<w, true, true>, g, b, 0, cs, a, sa);
     };
-    if (p2p) go(std::integral_constant<int, kWireBF16>{});
-    else go(std::integral_constant<int, kWireF32>{});
+    if (p2p) go(std::true_type{});
+    else go(std::false_type{});
 }
 }  // namespace
 
@@ -831,6 +832,8 @@ void tp_ar_stream_step(float* streams, const float* update, const float* update2
         stream_step(streams, update, nullptr, write, retain, max_forget, reads, n_reads, eps, rows, width, stream);
         return;
     }
+    const bool p2p = sync.link == TpLink::P2P;
+    if (p2p && sync.my_words == nullptr) throw std::runtime_error("mistral5 tp_ar_stream_step: the pair has no word inbox");
     for (int r0 = 0; r0 < rows; r0 += kChunk) {
         TpStepArgs a{streams + (size_t) r0 * kStreams * width, update + (size_t) r0 * width,
                      update2 ? update2 + (size_t) r0 * width : nullptr, write, retain, max_forget, eps, width, n_reads, {}};
@@ -838,7 +841,7 @@ void tp_ar_stream_step(float* streams, const float* update, const float* update2
             a.read[j] = reads[j]; a.read[j].out += (size_t) r0 * width;
             if (reads[j].out_q) a.read[j].out_q = static_cast<Q81*>(reads[j].out_q) + (size_t) r0 * (width >> 5);
         }
-        launch_ar_step(a, sync_args(sync), std::min(kChunk, rows - r0), sync.link == TpLink::P2P, cs);
+        launch_ar_step(a, sync_args(sync), std::min(kChunk, rows - r0), p2p, cs);
     }
     check("tp_ar_stream_step");
 }

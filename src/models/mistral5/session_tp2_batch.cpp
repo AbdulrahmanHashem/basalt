@@ -91,12 +91,12 @@ void Session::scatter_batch_tp2(int rank, const Work& w, int vhead_mode) {
     const int E = g_.n_embd;
     BatchScratch& b0 = m_.batch(0);
     BatchScratch& br = m_.batch(rank);
+    const int rows = segs_.empty() ? 0 : segs_.back().row0 + segs_.back().rows;
+    if (rows > 0) copy_rows_to_ptrs(w.hn, br.tap_row, rows, E, st);
     int at = 0;
     for (size_t i = 0; i < segs_.size(); ++i) {
         const Seg& sg = segs_[i];
         Session& t = *sg.s;
-        cudaMemcpyAsync(rank == 0 ? t.tap_ : t.r1_.tap, w.hn + (size_t) sg.row0 * E, (size_t) sg.rows * E * 4,
-                        cudaMemcpyDeviceToDevice, st);
         if (batch_div_)
             cudaMemcpyAsync(rank == 0 ? t.ds_.hin : t.r1_.ds.hin, br.dr.hin + (size_t) i * E, (size_t) E * 4,
                             cudaMemcpyDeviceToDevice, st);
@@ -231,10 +231,11 @@ bool Session::settle_batch_tp2(Session* const* peers, const int64_t* pos, int co
             float* rrec_in = rank == 0 ? s.rec_in_ : s.r1_.rec_in;
             float* rrec_conv = rank == 0 ? s.rec_conv_ : s.r1_.rec_conv;
             float* rrec_ab = rank == 0 ? s.rec_ab_ : s.r1_.rec_ab;
-            if (pl.full_win) cudaMemcpyAsync(rgs, rgs_win, s.gs_floats_ * 4, cudaMemcpyDeviceToDevice, st);
-            else gdp_scan_layers(rrec_conv, (int64_t) s.rec_rows_ * cc, rrec_ab, (int64_t) s.rec_rows_ * abw, abw, rgs, (int64_t) sf,
+            if (pl.full_win && !s.win_inplace_) cudaMemcpyAsync(rgs, rgs_win, s.gs_floats_ * 4, cudaMemcpyDeviceToDevice, st);
+            else if (!pl.full_win) gdp_scan_layers(rrec_conv, (int64_t) s.rec_rows_ * cc, rrec_ab, (int64_t) s.rec_rows_ * abw, abw, rgs, (int64_t) sf,
                                  g_.gdp_layers(), pl.n, gs, st);
-            gdp_conv_commit(rrec_in, cc, (int64_t) s.rec_rows_ * cc, rgconv, g_.gdp_layers(), pl.n, gs, st);
+            if (!s.win_conv_inplace_)
+                gdp_conv_commit(rrec_in, cc, (int64_t) s.rec_rows_ * cc, rgconv, g_.gdp_layers(), pl.n, gs, st);
         }
         if (m_total > 0) {
             KvRows* h = br.row_kv_h + (size_t) aslot * L * kBatchCap + (size_t) (L - 1) * kBatchCap;
@@ -293,6 +294,8 @@ bool Session::settle_batch_tp2(Session* const* peers, const int64_t* pos, int co
             s.div_ready_ = true, s.div_pos_ = pl.pos, s.div_anchor_ = s.div_pick_[(size_t) pl.n - 1];
         s.win_pos_ = pl.pos;
         s.win_rows_ = 0;
+        s.win_inplace_ = false;
+        s.win_conv_inplace_ = false;
     }
     return true;
 }
@@ -427,12 +430,30 @@ bool Session::batch_stage_tp2(const model::BatchView& v, std::string& err) {
         cudaMemcpyAsync(br.row_kv, h, (size_t) n_layers * kBatchCap * sizeof(KvRows), cudaMemcpyHostToDevice, st);
         cudaMemcpyAsync(br.sseg, sh, (size_t) n_layers * bk::kWindowSegsMax * sizeof(SdsaSeg), cudaMemcpyHostToDevice, st);
         GdpSeg* gs = br.gseg_h + (size_t) aslot * bk::kWindowSegsMax;
+        uint8_t* seg_of = br.seg_of_h + (size_t) aslot * kBatchCap;
+        float** tap_row = br.tap_row_h + (size_t) aslot * kBatchCap;
+        int end = 0;
         for (size_t i = 0; i < segs_.size(); ++i) {
             const Session& t = *segs_[i].s;
-            if (rank == 0) gs[i] = GdpSeg{t.gconv_, t.rec_in_, t.rec_conv_, t.rec_ab_, t.gs_, t.gs_win_, segs_[i].row0, segs_[i].rows};
-            else gs[i] = GdpSeg{t.r1_.gconv, t.r1_.rec_in, t.r1_.rec_conv, t.r1_.rec_ab, t.r1_.gs, t.r1_.gs_win, segs_[i].row0, segs_[i].rows};
+            if (rank == 0)
+                gs[i] = GdpSeg{t.gconv_, t.rec_in_, t.rec_conv_, t.rec_ab_, t.gs_,
+                               segs_[i].rows == 1 ? t.gs_ : t.gs_win_, segs_[i].row0, segs_[i].rows};
+            else
+                gs[i] = GdpSeg{t.r1_.gconv, t.r1_.rec_in, t.r1_.rec_conv, t.r1_.rec_ab, t.r1_.gs,
+                               segs_[i].rows == 1 ? t.r1_.gs : t.r1_.gs_win, segs_[i].row0, segs_[i].rows};
+            float* rtap = rank == 0 ? t.tap_ : t.r1_.tap;
+            for (int r = 0; r < segs_[i].rows; ++r) {
+                const int wr = segs_[i].row0 + r;
+                seg_of[wr] = (uint8_t) i;
+                tap_row[wr] = rtap + (size_t) r * g_.n_embd;
+            }
+            end = std::max(end, segs_[i].row0 + segs_[i].rows);
         }
         cudaMemcpyAsync(br.gseg, gs, segs_.size() * sizeof(GdpSeg), cudaMemcpyHostToDevice, st);
+        if (end > 0) {
+            cudaMemcpyAsync(br.seg_of, seg_of, (size_t) end, cudaMemcpyHostToDevice, st);
+            cudaMemcpyAsync(br.tap_row, tap_row, (size_t) end * sizeof(float*), cudaMemcpyHostToDevice, st);
+        }
         if (batch_heads_ > 0 && !batch_all_head_) {
             int32_t* hi = br.tp_head_idx_h + (size_t) aslot * kBatchCap;
             int at = 0;
@@ -671,7 +692,8 @@ bool Session::batch_forward_tp2(const model::BatchView& v, std::string& err) {
             t.logits_ = b0.logits + (size_t) head_at * g_.n_vocab;
             head_at += sg.head;
         }
-        t.win_pos_ = sg.pos, t.win_rows_ = sg.rows, t.win_row0_ = sg.row0, t.win_log_ = log;
+        t.win_pos_ = sg.pos, t.win_rows_ = sg.rows, t.win_inplace_ = sg.rows == 1, t.win_conv_inplace_ = sg.rows == 1,
+        t.win_row0_ = sg.row0, t.win_log_ = log;
     }
     return !ex->failed(err);
 }

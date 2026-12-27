@@ -540,7 +540,7 @@ model::Result Mistral5Model::plan_tp2(const model::LoadRequest& req, core::LoadP
     // Side-stream latent AR sync (tp_lat_) holds up to 32 rows x 768 = 24576 floats (128 KiB/card).
     const int64_t dec_elems = slots_ > 1 ? 524288 : 131072;
     const int64_t lat_elems = slots_ > 1 ? 131072 : 32768;
-    if (!bk::tp_sync_alloc(tp_dec_, device_, dev1_, dec_elems, 0, tp_link_, err)) return fail(err);
+    if (!bk::tp_sync_alloc(tp_dec_, device_, dev1_, dec_elems, 0, tp_link_, err, false, false, /*words=*/true)) return fail(err);
     if (!bk::tp_sync_alloc(tp_lat_, device_, dev1_, lat_elems, 0, tp_link_, err)) return fail(err);
     const bool want_mtp = g.mtp_layers > 0 && req.spec >= 2;
     const int64_t mtp_elems = slots_ > 1 ? 131072 : 4096;

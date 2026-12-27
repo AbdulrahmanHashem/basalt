@@ -143,6 +143,10 @@ struct BatchScratch {
     SdsaSeg* sseg_h = nullptr;    // pinned [kStage][...]: its staging
     GdpSeg* gseg = nullptr;               // device [kWindowSegsMax]: the segments' DeltaProduct buffers
     GdpSeg* gseg_h = nullptr;             // pinned [kStage][kWindowSegsMax]
+    uint8_t* seg_of = nullptr;            // device [kBatchCap]: each row's segment index
+    uint8_t* seg_of_h = nullptr;          // pinned [kStage][kBatchCap]
+    float** tap_row = nullptr;            // device [kBatchCap]: each row's session tap destination
+    float** tap_row_h = nullptr;          // pinned [kStage][kBatchCap]
     uint64_t* draw_ids = nullptr;         // device [2][kBatchCap]: each slot's draw seed, then its draw index (batch_draw_all)
     int32_t* picks = nullptr;             // device [kBatchCap]: the picks of that call
     int32_t* picks_h = nullptr;           // pinned [kBatchCap]
@@ -477,7 +481,7 @@ private:
                   const int32_t* pos, int64_t keys, float* out, bool xq = false, int state = -1,
                   const basalt::kernels::TpSync* barrier = nullptr);
     void shared_expert_tp2(int rank, Work& w, const MoeWeights& mw, const float* x, int rows, float* out, bool xq);
-    void moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, cudaStream_t st);
+    void moe_local_tp2(int rank, Work& w, const MoeWeights& mw, int rows, const int32_t* ids, cudaStream_t st);
     bool ensure_full_logits_tp2(std::string& err);
     model::Result draft_begin_tp2(int32_t anchor, int64_t pos, int n);
     model::Result draft_end_tp2(int32_t* ids, float* conf, int max_n, int& n);
@@ -592,6 +596,7 @@ private:
     int win_rows_ = 0;
     int rec_rows_ = kRows;                   // per-slot GDP/tap record stride (kRows in multi-slot TP=2, w_.R solo)
     bool win_inplace_ = false;   // the window's one row updated the kept states in place: settle has nothing to copy
+    bool win_conv_inplace_ = false;   // a batch window's one row also advanced the convolution histories: settle has nothing to commit
     int win_row0_ = 0;                       // its first row in the window it shared with other sessions
     uint64_t win_log_ = 0;                   // tensor mode: its window's choice log (TpExpertStore::end_window_r0)
     std::vector<int32_t> win_tok_;           // its tokens

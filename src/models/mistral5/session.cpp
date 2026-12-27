@@ -249,6 +249,8 @@ void lay_row_kv(BatchScratch& b, const Geometry& g, A&& a) {
     b.row_kv = (KvRows*) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(KvRows));
     b.sseg = (SdsaSeg*) a((size_t) (g.sdsa_layers() + 1) * bk::kWindowSegsMax * sizeof(SdsaSeg));
     b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
+    b.seg_of = (uint8_t*) a((size_t) kBatchCap);
+    b.tap_row = (float**) a((size_t) kBatchCap * sizeof(float*));
     b.draw_ids = (uint64_t*) a((size_t) 2 * kBatchCap * sizeof(uint64_t));
     b.picks = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
 }
@@ -315,6 +317,8 @@ BatchScratch::~BatchScratch() {
     if (row_kv_h) cudaFreeHost(row_kv_h);
     if (sseg_h) cudaFreeHost(sseg_h);
     if (gseg_h) cudaFreeHost(gseg_h);
+    if (seg_of_h) cudaFreeHost(seg_of_h);
+    if (tap_row_h) cudaFreeHost(tap_row_h);
     if (picks_h) cudaFreeHost(picks_h);
     if (tp_head_idx_h) cudaFreeHost(tp_head_idx_h);
     if (tp_div_h) cudaFreeHost(tp_div_h);
@@ -357,6 +361,11 @@ bool batch_init(BatchScratch& b, const Geometry& g, int rows, int verify_rows, i
     if (cudaHostAlloc((void**) &b.gseg_h, (size_t) kStage * bk::kWindowSegsMax * sizeof(GdpSeg), cudaHostAllocDefault) != cudaSuccess) {
         b.gseg_h = nullptr;
         err = "cannot pin the batch's segment tables";
+        return false;
+    }
+    if (cudaHostAlloc((void**) &b.seg_of_h, (size_t) kStage * kBatchCap, cudaHostAllocDefault) != cudaSuccess ||
+        cudaHostAlloc((void**) &b.tap_row_h, (size_t) kStage * kBatchCap * sizeof(float*), cudaHostAllocDefault) != cudaSuccess) {
+        err = "cannot pin the batch's row destinations";
         return false;
     }
     if (cudaHostAlloc((void**) &b.row_kv_h, (size_t) kStage * (g.sdsa_layers() + 1) * kBatchCap * sizeof(KvRows), cudaHostAllocDefault) !=
@@ -414,6 +423,8 @@ bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, int rank, int verify_
     b.row_kv = (KvRows*) a((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(KvRows));
     b.sseg = (SdsaSeg*) a((size_t) (g.sdsa_layers() + 1) * bk::kWindowSegsMax * sizeof(SdsaSeg));
     b.gseg = (GdpSeg*) a((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
+    b.seg_of = (uint8_t*) a((size_t) kBatchCap);
+    b.tap_row = (float**) a((size_t) kBatchCap * sizeof(float*));
     b.tp_keep_d = (int32_t*) a(sizeof(int32_t));
     b.tp_head_idx = (int32_t*) a((size_t) kBatchCap * sizeof(int32_t));
     b.picks = (int32_t*) a((size_t) verify_rows * sizeof(int32_t));
@@ -727,7 +738,8 @@ bool Session::settle(int64_t pos, std::string& err) {
     } else {
         cudaMemcpyAsync(gs_, gs_win_, gs_floats_ * 4, cudaMemcpyDeviceToDevice, stream_);
     }
-    gdp_conv_commit(rec_in_, cc, (int64_t) stride * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
+    if (!win_conv_inplace_)
+        gdp_conv_commit(rec_in_, cc, (int64_t) stride * cc, gconv_, g_.gdp_layers(), n, gs, stream_);
     if (m_.mtp()) {
         // the rows whose next token is known: the row before the window (h_last_) and the kept rows but the last
         const int64_t from = std::max(mtp_next_, win_pos_ - 1), to = win_pos_ + n - 1;   // [from, to)
@@ -745,6 +757,7 @@ bool Session::settle(int64_t pos, std::string& err) {
     win_pos_ = pos;
     win_rows_ = 0;
     win_inplace_ = false;
+    win_conv_inplace_ = false;
     return true;
 }
 

@@ -48,7 +48,7 @@
 48	basalt::models::inkling2::(anonymous namespace)::mix_kernel(float const*, long, basalt::models::inkling2::DsMixArgs, float*, long, int const*, float*, int, int*)
 8	basalt::models::inkling2::(anonymous namespace)::prepare_kernel(basalt::models::inkling2::AttnPrep)
 32	basalt::models::mistral5::(anonymous namespace)::gdp_conv_commit_kernel(float const*, long, long, float*, long, int, int, int)
-40	basalt::models::mistral5::(anonymous namespace)::gdp_conv_prep_segs_kernel(float const*, long, float const*, int, int, float const*, long, float const*, float const*, int, int, basalt::models::mistral5::GdpSeg const*, int, basalt::models::mistral5::GdpOff)
+40	basalt::models::mistral5::(anonymous namespace)::gdp_conv_prep_segs_kernel(float const*, long, float const*, int, int, float const*, long, float const*, float const*, int, int, basalt::models::mistral5::GdpSeg const*, int, basalt::models::mistral5::GdpOff, unsigned char const*)
 64	basalt::models::mistral5::(anonymous namespace)::gdp_scan_tc_stage_a_kernel(float const*, float const*, long, int, int, int, basalt::models::mistral5::(anonymous namespace)::PackedPre*)
 32	basalt::models::mistral5::(anonymous namespace)::qkv_rope_kernel(float const*, int, int, int, float, unsigned short*, unsigned short*, unsigned short*)
 16	basalt::models::museglimmer::(anonymous namespace)::embed_kernel(unsigned char const*, float const*, long, int const*, int, float, bool, float*)
