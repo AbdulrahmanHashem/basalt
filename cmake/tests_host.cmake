@@ -708,6 +708,14 @@ basalt_embed_manifest(sm_count_cache_test)
 basalt_cpu_test(NAME sm_count_cache_test COMMAND sm_count_cache_test)
 set_tests_properties(sm_count_cache_test PROPERTIES TIMEOUT 120 PROCESSORS 4)
 
+# Masked and biased redraws use disjoint Philox counters. No GPU.
+add_executable(redraw_counter_test tests/core/redraw_counter_test.cpp)
+target_include_directories(redraw_counter_test PRIVATE include ${_gpu_include_directories})
+target_link_libraries(redraw_counter_test PRIVATE warnings)
+basalt_embed_manifest(redraw_counter_test)
+basalt_cpu_test(NAME redraw_counter_test COMMAND redraw_counter_test)
+set_tests_properties(redraw_counter_test PROPERTIES TIMEOUT 60)
+
 if(BASALT_MODEL_QWEN4EXP)
 # the n-gram table read straight from the SSD. The selftest needs only the CPU and a temp file.
 add_executable(ple_reader_test tests/ngram/ple_reader_test.cpp)
