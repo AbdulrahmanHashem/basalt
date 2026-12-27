@@ -238,10 +238,6 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
                 // Each projection rounds the normed value directly, before it leaves the register.
                 const uint16_t hi = bk::bf16_from_f32(y);
                 rd.out_bf16[col] = hi;
-                if (rd.out_bf16_lo) {
-                    const float hf = __uint_as_float((uint32_t) hi << 16);
-                    rd.out_bf16_lo[col] = __bfloat16_as_ushort(__float2bfloat16_rn(__fsub_rn(y, hf)));
-                }
                 if (rd.out_mx) prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
             } else if (rd.out_mx) {
                 prefill::mxfp8::put_block(y, rd.out_mx, col, gridDim.x, W);
@@ -410,10 +406,6 @@ __global__ void __launch_bounds__(kSplit * 32) step_rows_v4_kernel(const StepArg
 #pragma unroll
     for (int b = 0; b < kSplit; ++b) tot.x += slice_sum[b].x, tot.y += slice_sum[b].y;
     const float inv[2] = {1.0f / sqrtf(tot.x / (float) W + a.eps), 1.0f / sqrtf(tot.y / (float) W + a.eps)};
-    auto emit_bf16_lo = [](float y, uint16_t hi) -> uint16_t {
-        const float hf = __uint_as_float((uint32_t) hi << 16);
-        return __bfloat16_as_ushort(__float2bfloat16_rn(__fsub_rn(y, hf)));
-    };
 #pragma unroll
     for (int j = 0; j < (MX ? 1 : 2); ++j) {
         if (j >= a.reads) break;
@@ -434,14 +426,6 @@ __global__ void __launch_bounds__(kSplit * 32) step_rows_v4_kernel(const StepArg
                 const uint16_t h3 = bk::bf16_from_f32(y.w);
                 *reinterpret_cast<uint2*>(rd.out_bf16 + (size_t) r * W + (size_t) iv * 4) =
                     make_uint2((uint32_t) h0 | ((uint32_t) h1 << 16), (uint32_t) h2 | ((uint32_t) h3 << 16));
-                if (rd.out_bf16_lo) {
-                    const uint16_t l0 = emit_bf16_lo(y.x, h0);
-                    const uint16_t l1 = emit_bf16_lo(y.y, h1);
-                    const uint16_t l2 = emit_bf16_lo(y.z, h2);
-                    const uint16_t l3 = emit_bf16_lo(y.w, h3);
-                    *reinterpret_cast<uint2*>(rd.out_bf16_lo + (size_t) r * W + (size_t) iv * 4) =
-                        make_uint2((uint32_t) l0 | ((uint32_t) l1 << 16), (uint32_t) l2 | ((uint32_t) l3 << 16));
-                }
                 if (rd.out_mx) put_block_v4(y, rd.out_mx, r, (int) gridDim.x, W, iv, lane);
             } else if (rd.out_mx) {
                 put_block_v4(y, rd.out_mx, r, (int) gridDim.x, W, iv, lane);
@@ -537,19 +521,16 @@ void stream_step(float* streams, const float* update, const float* update2, cons
                       (!write || ((reinterpret_cast<uintptr_t>(update) & 15u) == 0u &&
                                   (!update2 || (reinterpret_cast<uintptr_t>(update2) & 15u) == 0u)));
     for (int j = 0; j < n_reads; ++j) {
-        if (reads[j].out_bf16_lo && !reads[j].out_bf16)
-            throw std::runtime_error("mistral5 stream_step: out_bf16_lo requires out_bf16");
         a.read[j] = reads[j];
-        special_out = special_out || reads[j].out_bf16 || reads[j].out_bf16_lo || reads[j].out_mx;
+        special_out = special_out || reads[j].out_bf16 || reads[j].out_mx;
         any_q = any_q || (reads[j].out_q != nullptr);
         aligned_v4 = aligned_v4 && ((reinterpret_cast<uintptr_t>(reads[j].norm) & 15u) == 0u) &&
                      (!reads[j].out || (reinterpret_cast<uintptr_t>(reads[j].out) & 15u) == 0u) &&
                      (!reads[j].out_bf16 || (reinterpret_cast<uintptr_t>(reads[j].out_bf16) & 7u) == 0u) &&
-                     (!reads[j].out_bf16_lo || (reinterpret_cast<uintptr_t>(reads[j].out_bf16_lo) & 7u) == 0u) &&
                      (!reads[j].out_mx || (reinterpret_cast<uintptr_t>(reads[j].out_mx) & 3u) == 0u);
     }
     const bool use_rows = special_out || rows >= kStepRowsFrom;
-    const bool mx_only = n_reads == 1 && reads[0].out_mx && !reads[0].out_bf16 && !reads[0].out_bf16_lo && !reads[0].out &&
+    const bool mx_only = n_reads == 1 && reads[0].out_mx && !reads[0].out_bf16 && !reads[0].out &&
                          !reads[0].out_q;
     if (use_rows && aligned_v4 && !any_q) {
         if (width == 3072) {
