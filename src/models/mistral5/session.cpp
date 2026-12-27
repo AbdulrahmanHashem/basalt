@@ -398,6 +398,8 @@ uint64_t tp_batch_aux_bytes(const Geometry& g, bool mtp) {
     count((size_t) (g.sdsa_layers() + 1) * kBatchCap * sizeof(KvRows));
     count((size_t) (g.sdsa_layers() + 1) * bk::kWindowSegsMax * sizeof(SdsaSeg));
     count((size_t) bk::kWindowSegsMax * sizeof(GdpSeg));
+    count((size_t) kBatchCap);
+    count((size_t) kBatchCap * sizeof(float*));
     count(sizeof(int32_t));
     count((size_t) kBatchCap * sizeof(int32_t));
     count((size_t) kSoloRows * sizeof(int32_t));
@@ -451,6 +453,11 @@ bool tp_batch_aux_init(BatchScratch& b, const Geometry& g, int rank, int verify_
     if (cudaHostAlloc((void**) &b.gseg_h, (size_t) kStage * bk::kWindowSegsMax * sizeof(GdpSeg), cudaHostAllocPortable) != cudaSuccess) {
         b.gseg_h = nullptr;
         err = "cannot pin tensor-mode batch segment tables";
+        return false;
+    }
+    if (cudaHostAlloc((void**) &b.seg_of_h, (size_t) kStage * kBatchCap, cudaHostAllocPortable) != cudaSuccess ||
+        cudaHostAlloc((void**) &b.tap_row_h, (size_t) kStage * kBatchCap * sizeof(float*), cudaHostAllocPortable) != cudaSuccess) {
+        err = "cannot pin tensor-mode batch row destinations";
         return false;
     }
     if (cudaHostAlloc((void**) &b.row_kv_h, (size_t) kStage * (g.sdsa_layers() + 1) * kBatchCap * sizeof(KvRows), cudaHostAllocPortable) !=
